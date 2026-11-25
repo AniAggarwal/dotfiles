@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Includes upstream PR #83, which fixes live Apply with Hyprland's Lua config.
+revision=43f06d7e6d144df2d200914fdc695d74f11ed721
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/hyprmon/$revision-$(uname -m)"
+binary="$cache_dir/hyprmon"
+
+if [[ ! -x "$binary" ]]; then
+    (
+        mkdir -p -- "$cache_dir"
+        build_dir=$(mktemp -d "$cache_dir/build.XXXXXX")
+        trap 'rm -rf -- "$build_dir"' EXIT
+
+        git -C "$build_dir" init --quiet
+        git -C "$build_dir" fetch --quiet --depth=1 https://github.com/erans/hyprmon.git "$revision"
+        git -C "$build_dir" checkout --quiet --detach "$revision"
+        cd "$build_dir"
+        go build -trimpath -ldflags "-X main.Version=v0.0.17+lua-apply -X main.GitCommit=${revision:0:7}" -o hyprmon .
+        mv -fT -- hyprmon "$binary"
+    )
+fi
+
+exec "$binary" "$@"
