@@ -361,7 +361,7 @@ ShellRoot {
             }
 
             // Under the bar, or at the top edge while the bar is away; beside an open dropdown
-            // that it would cover (right of it, else left, else below it).
+            // that it would cover (left of it, else right, else below it).
             LevelOsd {
                 id: levelOsd
                 screen: panel.modelData
@@ -387,10 +387,10 @@ ShellRoot {
                     const popupRight = popupLeft + popup.panelWidth;
                     if (popupLeft >= left + implicitWidth || popupRight <= left)
                         return below;
-                    if (popupRight + BarStyle.popupGap + implicitWidth <= screenWidth)
-                        return { top: below.top, left: popupRight + BarStyle.popupGap };
                     if (popupLeft - BarStyle.popupGap - implicitWidth >= 0)
                         return { top: below.top, left: popupLeft - BarStyle.popupGap - implicitWidth };
+                    if (popupRight + BarStyle.popupGap + implicitWidth <= screenWidth)
+                        return { top: below.top, left: popupRight + BarStyle.popupGap };
                     return { top: host.margins.top + host.panelY + host.heightOf(popup) + BarStyle.popupGap, left: -1 };
                 }
                 topOffset: placement.top
