@@ -411,6 +411,8 @@ hl.window_rule({
 hl.env("AQ_DRM_DEVICES", "/dev/dri/intel-igpu")
 hl.env("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/intel_icd.json")
 hl.env("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+-- ssh run from terminals asks through this (environment.d only reaches systemd services).
+hl.env("SSH_ASKPASS", "/usr/bin/ksshaskpass")
 hl.env("XCURSOR_THEME", "Bibata-Modern-Classic")
 hl.env("XCURSOR_SIZE", "24")
 hl.env("HYPRCURSOR_THEME", "Bibata-Modern-Classic")
