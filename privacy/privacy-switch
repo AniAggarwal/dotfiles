@@ -4,9 +4,11 @@
 #   privacy-switch camera-off   keep the webcam's USB device deauthorized, now and from boot:
 #                               its /dev/video nodes go away and nothing can open it
 #   privacy-switch camera-on    authorize it again
-#   privacy-switch mic-off      give no user access to any capture PCM (/dev/snd/pcmC*D*c), now
-#                               and for every sound card that appears later; playback is untouched
-#   privacy-switch mic-on       give the active session its usual access again
+#   privacy-switch mic-off      remove every capture PCM node (/dev/snd/pcmC*D*c), now and for every
+#                               sound card that appears later; playback is untouched
+#   privacy-switch mic-on       create the nodes again and give the active session its usual access
+# The nodes are removed rather than locked: PipeWire ignores a whole card while any of its PCM
+# nodes is inaccessible, so locking capture also took the speakers away.
 # The udev rules in /etc/udev/rules.d are the state: a switch is off exactly while its rule file
 # exists. Devices are found here, never named by the caller.
 # Exit codes: 64 bad arguments, 69 webcam not found (camera-on).
@@ -70,17 +72,26 @@ case "$1" in
         [ "$(camera 1)" -gt 0 ] || exit 69
         ;;
     mic-off)
-        install_rule "$mic_rule" 'SUBSYSTEM=="sound", KERNEL=="pcmC[0-9]*D[0-9]*c", TAG-="uaccess"' mic-on
-        retag_capture
-        # The change event no longer grants access but does not take back what was granted.
+        install_rule "$mic_rule" 'SUBSYSTEM=="sound", KERNEL=="pcmC[0-9]*D[0-9]*c", TAG-="uaccess", RUN+="/usr/bin/rm -f $devnode"' mic-on
+        udevadm control --reload
+        # Unlinking does not close what is already open; whoever has it open keeps it until then.
         for node in /dev/snd/pcmC*D*c; do
             if [ -c "$node" ]; then
-                setfacl -b "$node"
+                rm -f "$node"
             fi
         done
         ;;
     mic-on)
         rm -f "$mic_rule"
+        udevadm control --reload
+        for dev in /sys/class/sound/pcmC*D*c; do
+            [ -r "$dev/dev" ] || continue
+            node=/dev/snd/${dev##*/}
+            [ -e "$node" ] && continue
+            IFS=: read -r major minor < "$dev/dev"
+            mknod -m 660 "$node" c "$major" "$minor"
+            chown root:audio "$node"
+        done
         retag_capture
         ;;
     *) exit 64 ;;
