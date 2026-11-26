@@ -360,8 +360,8 @@ ShellRoot {
                 workspace: panel.activeWorkspace
             }
 
-            // Under the bar, or at the top edge while the bar is away; below an open dropdown
-            // that it would cover.
+            // Under the bar, or at the top edge while the bar is away; beside an open dropdown
+            // that it would cover (right of it, else left, else below it).
             LevelOsd {
                 id: levelOsd
                 screen: panel.modelData
@@ -374,19 +374,27 @@ ShellRoot {
                 label: root.osdLabel
                 // modelData is null for a moment while an unplugged screen's bar is torn down.
                 visible: root.osdScreen === panel.modelData?.name
-                topOffset: {
+                readonly property var placement: {
                     if (panel.fullscreen)
-                        return BarStyle.topGap + BarStyle.popupGap;
-                    const below = panel.margins.top + panel.height + BarStyle.popupGap;
+                        return { top: BarStyle.topGap + BarStyle.popupGap, left: -1 };
+                    const below = { top: panel.margins.top + panel.height + BarStyle.popupGap, left: -1 };
                     const popup = host.current;
                     if (!popup)
                         return below;
-                    const left = ((panel.modelData?.width ?? 0) - implicitWidth) / 2;
+                    const screenWidth = panel.modelData?.width ?? 0;
+                    const left = (screenWidth - implicitWidth) / 2;
                     const popupLeft = host.margins.left + popup.panelX;
-                    if (popupLeft >= left + implicitWidth || popupLeft + popup.panelWidth <= left)
+                    const popupRight = popupLeft + popup.panelWidth;
+                    if (popupLeft >= left + implicitWidth || popupRight <= left)
                         return below;
-                    return host.margins.top + host.panelY + host.heightOf(popup) + BarStyle.popupGap;
+                    if (popupRight + BarStyle.popupGap + implicitWidth <= screenWidth)
+                        return { top: below.top, left: popupRight + BarStyle.popupGap };
+                    if (popupLeft - BarStyle.popupGap - implicitWidth >= 0)
+                        return { top: below.top, left: popupLeft - BarStyle.popupGap - implicitWidth };
+                    return { top: host.margins.top + host.panelY + host.heightOf(popup) + BarStyle.popupGap, left: -1 };
                 }
+                topOffset: placement.top
+                leftOffset: placement.left
             }
 
             Item {

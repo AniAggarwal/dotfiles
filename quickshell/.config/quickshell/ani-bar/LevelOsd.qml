@@ -5,7 +5,8 @@ import Quickshell
 import Quickshell.Wayland
 
 // The OSD under the bar: a level (brightness, volume, microphone), or an app starting to use the
-// microphone, camera or screen. Centered at the top of the screen, `topOffset` pixels from its edge.
+// microphone, camera or screen. At the top of the screen, `topOffset` pixels from its edge;
+// centered, or `leftOffset` pixels from the left edge when that is 0 or more.
 PanelWindow {
     id: osd
 
@@ -19,6 +20,7 @@ PanelWindow {
     property var glyphs: []
     property string label
     property real topOffset: 0
+    property real leftOffset: -1
     readonly property bool privacy: kind === "privacy"
     readonly property string title: kind === "brightness" ? "Brightness" : kind === "source" ? "Microphone" : "Volume"
     readonly property string glyph: kind === "brightness" ? BarStyle.icons.brightness
@@ -26,7 +28,9 @@ PanelWindow {
         : BarStyle.volumeIcon(level / 100, muted)
 
     anchors.top: true
+    anchors.left: leftOffset >= 0
     margins.top: topOffset + (screen?.height ?? 0) * BarStyle.osdDrop
+    margins.left: Math.max(0, leftOffset)
     implicitWidth: privacy ? Math.min(420, privacyRow.implicitWidth + 28) : 230
     implicitHeight: privacy ? 40 : 59
     exclusionMode: ExclusionMode.Ignore
