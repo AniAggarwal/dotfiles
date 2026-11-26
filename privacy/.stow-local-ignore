@@ -1,6 +1,18 @@
-# Root files, never stowed. Install by hand:
+# Root files, never stowed. Build and install by hand (needs clang, libbpf, bpftool):
+#   b=$(mktemp -d)
+#   clang -O2 -g -Wall -target bpf -D__TARGET_ARCH_x86 -c mic-guard.bpf.c -o "$b/mic-guard.bpf.o"
+#   cc -O2 -Wall -Wextra -o "$b/mic-lock" mic-lock.c -lsystemd
 #   sudo install -o root -g root -m755 privacy-switch /usr/local/bin/
 #   sudo install -o root -g root -m644 org.ani.privacy-switch.policy /usr/share/polkit-1/actions/
+#   sudo install -d -o root -g root -m755 /usr/local/lib/privacy-switch
+#   sudo install -o root -g root -m755 "$b/mic-lock" /usr/local/lib/privacy-switch/
+#   sudo install -o root -g root -m644 "$b/mic-guard.bpf.o" /usr/local/lib/privacy-switch/
+#   sudo install -o root -g root -m644 privacy-mic.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now privacy-mic.service
 \.stow-local-ignore
 privacy-switch
 org\.ani\.privacy-switch\.policy
+mic-guard\.bpf\.c
+mic-lock\.c
+privacy-mic\.service

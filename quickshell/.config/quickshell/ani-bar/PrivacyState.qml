@@ -11,11 +11,13 @@ import Quickshell.Services.Pipewire
 //
 // Both switches are hard switches in /usr/local/bin/privacy-switch (polkit: off needs no password,
 // on needs an administrator), which keeps a udev rule for each: the webcam's USB device stays
-// deauthorized, and no user gets access to a capture PCM. The rules hold from boot, before the
+// deauthorized, and no user gets access to a capture PCM. For the mic it also runs
+// privacy-mic.service, which holds every capture switch off, so capture that was already open
+// records silence, and refuses Bluetooth microphone audio. The rules hold from boot, before the
 // bar runs, and their files are the state: a switch is off exactly while its rule exists. The
-// bar only reads them, and on top keeps every audio source muted while the mic is off, for
-// capture that was already open when access went away and for Bluetooth microphones, which have
-// no PCM node.
+// bar only reads them, and on top keeps every audio source muted while the mic is off, and moves
+// Bluetooth headsets off their headset profiles, whose playback can fail once their microphone
+// is refused.
 Scope {
     id: privacy
 
@@ -175,6 +177,67 @@ Scope {
             readonly property string state: [privacy.holdMute, modelData.ready, modelData.audio?.muted].join()
             onStateChanged: Qt.callLater(() => { if (source.modelData) privacy.holdMuted(source.modelData); })
             Component.onCompleted: privacy.holdMuted(modelData)
+        }
+    }
+
+    // ---- Bluetooth headsets ----
+
+    // A headset profile is what gives a Bluetooth card a source; while the mic is off each such
+    // card goes to its best available profile with outputs and no inputs, usually A2DP.
+    readonly property string headsetSources: sources.filter(node => node.name.startsWith("bluez_input."))
+        .map(node => node.name).sort().join()
+    onHeadsetSourcesChanged: leaveHeadsetProfiles()
+    onMicOffChanged: leaveHeadsetProfiles()
+    property bool headsetsAgain: false
+
+    function leaveHeadsetProfiles() {
+        if (!micOff || preview || headsetSources === "")
+            return;
+        if (cards.running || setProfiles.running)
+            headsetsAgain = true;
+        else
+            cards.running = true;
+    }
+
+    Process {
+        id: cards
+        command: ["pactl", "-f", "json", "list", "cards"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                let list = [];
+                try {
+                    list = JSON.parse(text);
+                } catch (error) {
+                    console.warn("privacy: pactl cards:", error);
+                }
+                const pairs = [];
+                for (const card of list) {
+                    const profiles = card.profiles || {};
+                    if (!card.name?.startsWith("bluez_card.") || !(profiles[card.active_profile]?.sources > 0))
+                        continue;
+                    const outputOnly = Object.keys(profiles)
+                        .filter(name => profiles[name].available && profiles[name].sinks > 0 && profiles[name].sources === 0)
+                        .sort((a, b) => profiles[b].priority - profiles[a].priority);
+                    if (outputOnly.length > 0)
+                        pairs.push(card.name, outputOnly[0]);
+                }
+                if (pairs.length > 0) {
+                    setProfiles.command = ["sh", "-c", 'while [ "$#" -ge 2 ]; do pactl set-card-profile "$1" "$2"; shift 2; done', "sh"].concat(pairs);
+                    setProfiles.running = true;
+                }
+            }
+        }
+        onExited: if (!setProfiles.running && privacy.headsetsAgain) {
+            privacy.headsetsAgain = false;
+            Qt.callLater(privacy.leaveHeadsetProfiles);
+        }
+    }
+
+    Process {
+        id: setProfiles
+        onExited: if (privacy.headsetsAgain) {
+            privacy.headsetsAgain = false;
+            Qt.callLater(privacy.leaveHeadsetProfiles);
         }
     }
 

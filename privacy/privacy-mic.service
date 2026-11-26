@@ -1,0 +1,19 @@
+# Cuts off microphone capture that is already open while the mic switch is off: holds every
+# card's capture switches off (mic-lock) and keeps the BPF guard loaded (privacy-switch mic-guard).
+# Started by privacy-switch mic-off and at boot while the mic rule exists; stopped by mic-on.
+[Unit]
+Description=Microphone kill switch
+ConditionPathExists=/etc/udev/rules.d/71-privacy-mic.rules
+
+[Service]
+Type=notify
+ExecStartPre=/usr/local/bin/privacy-switch mic-guard
+ExecStart=/usr/local/lib/privacy-switch/mic-lock
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -5,13 +5,20 @@
 #                               its /dev/video nodes go away and nothing can open it
 #   privacy-switch camera-on    authorize it again
 #   privacy-switch mic-off      remove every capture PCM node (/dev/snd/pcmC*D*c), now and for every
-#                               sound card that appears later; playback is untouched
-#   privacy-switch mic-on       create the nodes again and give the active session its usual access
+#                               sound card that appears later, and start privacy-mic.service, which
+#                               cuts off capture that is already open; playback is untouched
+#   privacy-switch mic-on       stop privacy-mic.service, create the nodes again and give the active
+#                               session its usual access
+#   privacy-switch mic-guard    privacy-mic.service's first step: load the BPF guard if the mic is off
 # The nodes are removed rather than locked: PipeWire ignores a whole card while any of its PCM
 # nodes is inaccessible, so locking capture also took the speakers away.
+# Removing a node does not close it for whoever has it open. privacy-mic.service covers that, from
+# boot while the mic is off: mic-lock holds every card's capture switches off, so an open capture
+# stream records silence, and the BPF guard (mic-guard.bpf.o) refuses Bluetooth microphone audio
+# (SCO and ISO sockets, open or new) and raw HDA codec verbs, the way around the locked switch.
 # The udev rules in /etc/udev/rules.d are the state: a switch is off exactly while its rule file
 # exists. Devices are found here, never named by the caller.
-# Exit codes: 64 bad arguments, 69 webcam not found (camera-on).
+# Exit codes: 64 bad arguments, 69 webcam not found (camera-on); others from the failing step.
 set -eu
 PATH=/usr/bin
 export PATH
@@ -21,6 +28,10 @@ rules=/etc/udev/rules.d
 camera_rule=$rules/90-privacy-camera.rules
 # After 70-uaccess.rules tags sound devices and before 73-seat-late.rules grants the ACL.
 mic_rule=$rules/71-privacy-mic.rules
+mic_service=privacy-mic.service
+bpf_object=/usr/local/lib/privacy-switch/mic-guard.bpf.o
+# The guard's links are pinned here, so it stays attached with no process holding it.
+bpf_pin=/sys/fs/bpf/privacy-mic
 
 # Integrated_Webcam_HD (Microdia 0c45:6d1f): the colour and IR cameras are one USB device.
 vendor=0c45
@@ -74,14 +85,26 @@ case "$1" in
     mic-off)
         install_rule "$mic_rule" 'SUBSYSTEM=="sound", KERNEL=="pcmC[0-9]*D[0-9]*c", TAG-="uaccess", RUN+="/usr/bin/rm -f $devnode"' mic-on
         udevadm control --reload
-        # Unlinking does not close what is already open; whoever has it open keeps it until then.
         for node in /dev/snd/pcmC*D*c; do
             if [ -c "$node" ]; then
                 rm -f "$node"
             fi
         done
+        # Unlinking does not close what is already open: the service cuts that off.
+        systemctl start "$mic_service"
+        ;;
+    mic-guard)
+        [ -e "$mic_rule" ] || exit 0
+        [ -e "$bpf_pin" ] && exit 0
+        # Loaded beside its final name and renamed whole, so a pin found above is a complete guard.
+        rm -rf "$bpf_pin.new"
+        bpftool prog loadall "$bpf_object" "$bpf_pin.new" autoattach
+        mv "$bpf_pin.new" "$bpf_pin"
         ;;
     mic-on)
+        # Gives the capture switches back their values from before mic-off.
+        systemctl stop "$mic_service"
+        rm -rf "$bpf_pin" "$bpf_pin.new"
         rm -f "$mic_rule"
         udevadm control --reload
         for dev in /sys/class/sound/pcmC*D*c; do
