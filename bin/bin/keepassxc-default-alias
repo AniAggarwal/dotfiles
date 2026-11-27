@@ -14,11 +14,16 @@ fix_alias() {
 	[[ -n $coll ]] && busctl --user call "${svc[@]}" SetAlias so default "$coll"
 }
 
+# Subscribe first, then check, so a collection created in between is not missed.
+exec 3< <(exec dbus-monitor --session \
+	"type='signal',interface='org.freedesktop.Secret.Service'" \
+	"type='signal',path='/org/freedesktop/secrets',interface='org.freedesktop.DBus.Properties'" \
+	"type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.secrets'")
+sleep 1
 fix_alias
-dbus-monitor --session "type='signal',interface='org.freedesktop.Secret.Service',member='CollectionCreated'" \
-	"type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.secrets'" |
-	while read -r line; do
-		[[ $line == signal* ]] || continue
-		sleep 1
-		fix_alias
-	done
+while read -r line <&3; do
+	[[ $line == signal* ]] || continue
+	# Let a burst of signals settle, then check once.
+	while read -r -t 1 _ <&3; do :; done
+	fix_alias
+done
