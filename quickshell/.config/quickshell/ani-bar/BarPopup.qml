@@ -23,6 +23,7 @@ FocusScope {
     property real panelHeight: 200
     // Centered under its chip instead of right-aligned with it.
     property bool centered: false
+    property Item hoveredChildMenu
 
     // Set by the host.
     property PopupHost host

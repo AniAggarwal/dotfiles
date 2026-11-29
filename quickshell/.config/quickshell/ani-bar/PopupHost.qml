@@ -31,7 +31,7 @@ PanelWindow {
     property bool grabbed: false
     readonly property bool busy: expand.running || morph.running || collapse.running
     readonly property bool settled: visible && !!current && !busy
-    readonly property bool hoverWithin: hover.hovered
+    readonly property bool hoverWithin: hover.hovered || !!current?.hoveredChildMenu
     readonly property real panelY: bar.height + BarStyle.popupGap
 
     // The popup whose content is on screen: `current`, or the one fading out.

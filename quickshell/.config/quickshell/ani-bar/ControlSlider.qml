@@ -8,6 +8,7 @@ Slider {
     implicitHeight: 25
     leftPadding: 6
     rightPadding: 6
+    wheelEnabled: true
 
     background: Rectangle {
         x: slider.leftPadding
