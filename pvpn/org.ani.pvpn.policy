@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- pkexec picks the action by program and first argument. -->
+<policyconfig>
+  <!-- Launching the ephemeral jailed browser is read-only from the frozen template. -->
+  <action id="org.ani.pvpn.browser.run">
+    <description>Launch Brave Origin inside the isolated Proton VPN namespace</description>
+    <message>Authentication is required to launch Brave Origin in the Proton VPN namespace</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/pvpn-browser</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--run</annotate>
+  </action>
+  <!-- Tearing down an idle namespace is always safe. -->
+  <action id="org.ani.pvpn.browser.teardown">
+    <description>Tear down an idle Proton VPN namespace</description>
+    <message>Authentication is required to tear down the Proton VPN namespace</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/pvpn-browser</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--teardown</annotate>
+  </action>
+  <!-- Updating the persistent hardening template requires admin auth so nothing unprivileged can tamper with it silently. -->
+  <action id="org.ani.pvpn.browser.configure">
+    <description>Configure and freeze Brave Origin hardening settings</description>
+    <message>Authentication is required to update the Brave Origin settings template</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/pvpn-browser</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">--configure</annotate>
+  </action>
+</policyconfig>

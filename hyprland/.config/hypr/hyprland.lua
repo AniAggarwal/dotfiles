@@ -295,8 +295,15 @@ hl.animation({ leaf = "workspaces", enabled = true, speed = 2.3, bezier = "swipe
 -- Keep browser fullscreen video from opting into automatic HDR.
 hl.window_rule({
     name = "brave-no-auto-hdr",
-    match = { class = "^(brave-browser)$" },
+    match = { class = "^(brave-(browser|origin))$" },
     no_auto_hdr = true,
+})
+
+-- Keep Brave Origin blacked out in any screen share or screen recording.
+hl.window_rule({
+    name = "brave-origin-no-screenshare",
+    match = { class = "^(brave-origin)$" },
+    no_screen_share = true,
 })
 
 -- Brave PWAs use an app-id-shaped class such as

@@ -1,0 +1,21 @@
+[Desktop Entry]
+Version=1.0
+Name=Brave Origin (Proton VPN)
+GenericName=Web Browser
+Comment=Ephemeral Brave Origin inside an isolated Proton VPN network namespace
+Exec=/usr/local/bin/pvpn-browser %U
+Icon=brave-origin
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+StartupNotify=false
+StartupWMClass=brave-origin
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=/usr/local/bin/pvpn-browser
+
+[Desktop Action new-private-window]
+Name=New Incognito Window
+Exec=/usr/local/bin/pvpn-browser --incognito

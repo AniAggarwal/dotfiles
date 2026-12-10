@@ -1,0 +1,574 @@
+#!/bin/sh
+# Root-owned launcher for Brave Origin inside an isolated Proton VPN WireGuard
+# network namespace under the dedicated _pvpn system user, with zero D-Bus
+# access, Wayland title/clipboard filtering, PipeWire metadata scrubbing, and
+# RAM-only tmpfs mounts for /tmp, /dev/shm, and $HOME.
+#
+# Usage:
+#   pvpn-browser [brave-origin args / URLs...]  # ephemeral --incognito session
+#   pvpn-browser --configure                    # edit settings and freeze sanitized template
+#   pvpn-browser --teardown                     # tear down pvpn namespace if idle
+set -eu
+PATH=/usr/bin
+export PATH
+umask 022
+
+lock=/run/pvpn-browser.lock
+netns=pvpn
+wg_dev=wg-pvpn
+wg_conf=/etc/wireguard/pvpn.conf
+jail_user=_pvpn
+tpl_dir=/etc/pvpn-browser/template
+
+if [ "$(id -u)" -ne 0 ]; then
+    # Do not exec: launchers like Rofi double-fork and orphan us to PID 1,
+    # and pkexec aborts ("Refusing to render service to dead parents") if ppid == 1.
+    case "${1:-}" in
+        --configure)
+            shift
+            /usr/bin/pkexec /usr/local/bin/pvpn-browser --configure "$@"
+            exit $?
+            ;;
+        --teardown)
+            /usr/bin/pkexec /usr/local/bin/pvpn-browser --teardown
+            exit $?
+            ;;
+        --run)
+            /usr/bin/pkexec /usr/local/bin/pvpn-browser "$@"
+            exit $?
+            ;;
+        *)
+            /usr/bin/pkexec /usr/local/bin/pvpn-browser --run "$@"
+            exit $?
+            ;;
+    esac
+fi
+
+teardown_if_idle() {
+    [ -e "/run/netns/$netns" ] || return 0
+    # Give dying helper children (e.g. chrome_crashpad_handler) a brief window to exit.
+    i=0
+    while [ "$i" -lt 6 ]; do
+        pids=$(ip netns pids "$netns" 2>/dev/null || true)
+        [ -z "$pids" ] && break
+        sleep 0.05
+        i=$((i + 1))
+    done
+    pids=$(ip netns pids "$netns" 2>/dev/null || true)
+    if [ -z "$pids" ]; then
+        ip netns del "$netns" 2>/dev/null || true
+    fi
+}
+
+mode=run
+case "${1:-}" in
+    --teardown)
+        (
+            flock -x 9
+            teardown_if_idle
+        ) 9>"$lock"
+        exit 0
+        ;;
+    --configure)
+        mode=configure
+        shift
+        if [ "$#" -eq 0 ]; then
+            set -- "brave://settings"
+        fi
+        ;;
+    --run)
+        mode=run
+        shift
+        ;;
+esac
+
+# Resolve the unprivileged desktop caller UID (for Wayland & PipeWire upstream auth).
+target_uid=${PKEXEC_UID:-${SUDO_UID:-}}
+case "$target_uid" in
+    ''|0|*[!0-9]*)
+        echo "pvpn-browser: refusing to run without a non-root caller UID (invoke via pkexec or sudo)" >&2
+        exit 64
+        ;;
+esac
+
+pw=$(getent passwd "$target_uid" || true)
+[ -n "$pw" ] || { echo "pvpn-browser: unknown caller UID $target_uid" >&2; exit 64; }
+target_gid=$(printf '%s' "$pw" | cut -d: -f4)
+
+# Resolve the dedicated _pvpn browser jail user.
+jpw=$(getent passwd "$jail_user" || true)
+[ -n "$jpw" ] || { echo "pvpn-browser: missing system user $jail_user (re-run install.sh)" >&2; exit 78; }
+jail_uid=$(printf '%s' "$jpw" | cut -d: -f3)
+jail_gid=$(printf '%s' "$jpw" | cut -d: -f4)
+jail_home=$(printf '%s' "$jpw" | cut -d: -f6)
+[ -d "$jail_home" ] || { echo "pvpn-browser: jail home missing: $jail_home (re-run install.sh)" >&2; exit 78; }
+
+runtime_dir="/run/user/$target_uid"
+[ -d "$runtime_dir" ] || { echo "pvpn-browser: runtime dir missing: $runtime_dir" >&2; exit 69; }
+[ "$(stat -c %u "$runtime_dir")" = "$target_uid" ] || {
+    echo "pvpn-browser: $runtime_dir is not owned by UID $target_uid" >&2
+    exit 77
+}
+
+wayland_display=""
+for sock in "$runtime_dir"/wayland-[0-9]*; do
+    if [ -S "$sock" ]; then
+        wayland_display=${sock##*/}
+        break
+    fi
+done
+[ -n "$wayland_display" ] || { echo "pvpn-browser: no Wayland socket in $runtime_dir" >&2; exit 69; }
+
+pulse_sock=""
+if [ -S "$runtime_dir/pulse/native" ]; then
+    pulse_sock="$runtime_dir/pulse/native"
+fi
+
+ensure_netns_up() {
+    [ -r "$wg_conf" ] || {
+        echo "pvpn-browser: missing WireGuard config $wg_conf" >&2
+        exit 78
+    }
+
+    if [ -e "/run/netns/$netns" ] && ip -n "$netns" link show dev "$wg_dev" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    bring_up_failed=1
+    cleanup_partial() {
+        if [ "$bring_up_failed" -eq 1 ]; then
+            ip netns del "$netns" 2>/dev/null || true
+            ip link del dev "$wg_dev" 2>/dev/null || true
+        fi
+    }
+    trap cleanup_partial EXIT
+
+    [ -e "/run/netns/$netns" ] && ip netns del "$netns" 2>/dev/null || true
+    ip link show dev "$wg_dev" >/dev/null 2>&1 && ip link del dev "$wg_dev" 2>/dev/null || true
+
+    addrs=$(awk -F= '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*Address[[:space:]]*=/ {
+            sub(/#.*/, "", $2)
+            gsub(/,/, " ", $2)
+            print $2
+        }
+    ' "$wg_conf")
+    [ -n "$addrs" ] || { echo "pvpn-browser: no Address= found in $wg_conf" >&2; exit 78; }
+
+    dns_ips=$(awk -F= '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*DNS[[:space:]]*=/ {
+            sub(/#.*/, "", $2)
+            gsub(/,/, " ", $2)
+            print $2
+        }
+    ' "$wg_conf")
+    [ -n "$dns_ips" ] || dns_ips="10.2.0.1"
+
+    install -d -o root -g root -m 0755 "/etc/netns/$netns"
+
+    tmp=$(mktemp "/etc/netns/$netns/.resolv.XXXXXX")
+    for ip_addr in $dns_ips; do
+        case "$ip_addr" in
+            *[!0-9a-fA-F.:]*)
+                rm -f "$tmp"
+                echo "pvpn-browser: invalid DNS IP in $wg_conf: $ip_addr" >&2
+                exit 78
+                ;;
+        esac
+        printf 'nameserver %s\n' "$ip_addr" >> "$tmp"
+    done
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "/etc/netns/$netns/resolv.conf"
+
+    tmp=$(mktemp "/etc/netns/$netns/.nsswitch.XXXXXX")
+    sed 's/resolve \[!UNAVAIL=return\] //' /etc/nsswitch.conf > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "/etc/netns/$netns/nsswitch.conf"
+
+    ip netns add "$netns"
+    ip link add dev "$wg_dev" type wireguard
+    ip link set dev "$wg_dev" netns "$netns"
+    wg-quick strip "$wg_conf" | ip netns exec "$netns" wg setconf "$wg_dev" /dev/stdin
+
+    has_v4=0
+    has_v6=0
+    for addr in $addrs; do
+        case "$addr" in
+            *[!0-9a-fA-F.:/]*)
+                echo "pvpn-browser: invalid Address in $wg_conf: $addr" >&2
+                exit 78
+                ;;
+            *:*)
+                ip -n "$netns" addr add "$addr" dev "$wg_dev"
+                has_v6=1
+                ;;
+            *.*)
+                ip -n "$netns" addr add "$addr" dev "$wg_dev"
+                has_v4=1
+                ;;
+            *)
+                echo "pvpn-browser: invalid Address in $wg_conf: $addr" >&2
+                exit 78
+                ;;
+        esac
+    done
+
+    ip -n "$netns" link set dev lo up
+    ip -n "$netns" link set dev "$wg_dev" up
+    if [ "$has_v4" -eq 1 ]; then
+        ip -n "$netns" route add default dev "$wg_dev"
+    fi
+    if [ "$has_v6" -eq 1 ]; then
+        ip -n "$netns" -6 route add default dev "$wg_dev"
+    fi
+
+    bring_up_failed=0
+    trap - EXIT
+}
+
+# Acquire lock only while bringing up the namespace so FD 9 is closed before browser exec.
+(
+    flock -x 9
+    ensure_netns_up
+) 9>"$lock"
+
+cleanup() {
+    (
+        flock -x 9
+        teardown_if_idle
+    ) 9>"$lock" || true
+}
+trap cleanup EXIT INT TERM HUP
+
+rc=0
+ip netns exec "$netns" /usr/bin/sh -eu -c '
+    mode=$1
+    target_uid=$2
+    target_gid=$3
+    jail_uid=$4
+    jail_gid=$5
+    jail_user=$6
+    jail_home=$7
+    runtime_dir=$8
+    wayland_display=$9
+    shift 9
+    pulse_sock=$1
+    tpl_dir=$2
+    caller_lang=$3
+    shift 3
+
+    # Ensure mounts created inside this private mount namespace never propagate to the host.
+    mount --make-rslave /
+
+    # Sever host D-Bus and systemd-resolved Varlink sockets (leave stub-resolv.conf intact).
+    for sock in \
+        "$runtime_dir/bus" \
+        /run/dbus/system_bus_socket \
+        /run/systemd/resolve/io.systemd.Resolve \
+        /run/systemd/resolve/io.systemd.Resolve.Monitor
+    do
+        if [ -e "$sock" ]; then
+            mount --bind /dev/null "$sock"
+        fi
+    done
+
+    # Bridge Wayland (filtered) and PipeWire-Pulse (raw passthrough) via wayland-guard
+    # running as the desktop user so Hyprland and pipewire-pulse see SO_PEERCRED for that user,
+    # while _pvpn gets its own isolated XDG_RUNTIME_DIR containing only the two proxied sockets.
+    install -d -o root -g root -m 0700 /run/pvpn-ipc /run/pvpn-runtime
+    mount -t tmpfs -o "size=1M,mode=0700,uid=$target_uid,gid=$target_gid,nosuid,nodev" tmpfs /run/pvpn-ipc
+    install -d -o "$target_uid" -g "$target_gid" -m 0700 /run/pvpn-ipc/up
+    install -d -o "$target_uid" -g "$target_gid" -m 0755 /run/pvpn-ipc/listen
+
+    wl_upstream=/run/pvpn-ipc/up/wayland
+    wl_proxy=/run/pvpn-ipc/listen/wayland.sock
+    : > "$wl_upstream"
+    mount --bind "$runtime_dir/$wayland_display" "$wl_upstream"
+
+    pa_upstream=""
+    pa_proxy=""
+    if [ -n "$pulse_sock" ]; then
+        pa_upstream=/run/pvpn-ipc/up/pulse
+        pa_proxy=/run/pvpn-ipc/listen/pulse.sock
+        : > "$pa_upstream"
+        mount --bind "$pulse_sock" "$pa_upstream"
+        setpriv --reuid="$target_uid" --regid="$target_gid" --init-groups --inh-caps=-all \
+            /usr/local/lib/pvpn-browser/wayland-guard "$wl_upstream" "$wl_proxy" "$pa_upstream" "$pa_proxy" &
+    else
+        setpriv --reuid="$target_uid" --regid="$target_gid" --init-groups --inh-caps=-all \
+            /usr/local/lib/pvpn-browser/wayland-guard "$wl_upstream" "$wl_proxy" &
+    fi
+    guard_pid=$!
+
+    i=0
+    while [ ! -S "$wl_proxy" ] || { [ -n "$pa_proxy" ] && [ ! -S "$pa_proxy" ]; }; do
+        kill -0 "$guard_pid" 2>/dev/null || { echo "pvpn-browser: wayland-guard exited early" >&2; exit 1; }
+        sleep 0.01
+        i=$((i + 1))
+        [ "$i" -lt 200 ] || {
+            echo "pvpn-browser: wayland-guard timed out" >&2
+            kill "$guard_pid" 2>/dev/null || true
+            exit 1
+        }
+    done
+
+    # Build isolated XDG_RUNTIME_DIR for _pvpn containing only the proxied sockets.
+    mount -t tmpfs -o "size=4M,mode=0700,uid=$jail_uid,gid=$jail_gid,nosuid,nodev" tmpfs /run/pvpn-runtime
+    : > "/run/pvpn-runtime/$wayland_display"
+    mount --bind "$wl_proxy" "/run/pvpn-runtime/$wayland_display"
+    pulse_env=""
+    if [ -n "$pa_proxy" ]; then
+        install -d -o "$jail_uid" -g "$jail_gid" -m 0700 /run/pvpn-runtime/pulse
+        : > /run/pvpn-runtime/pulse/native
+        mount --bind "$pa_proxy" /run/pvpn-runtime/pulse/native
+        pulse_env="unix:/run/pvpn-runtime/pulse/native"
+    fi
+
+    # Hide host /home and /run/user completely and replace /tmp, /dev/shm, and $jail_home with RAM tmpfs.
+    mount -t tmpfs -o "size=64k,mode=0000,nosuid,nodev" tmpfs /home
+    mount -t tmpfs -o "size=64k,mode=0000,nosuid,nodev" tmpfs /run/user
+    mount -t tmpfs -o "size=512M,mode=1777,nosuid,nodev" tmpfs /tmp
+    mount -t tmpfs -o "size=512M,mode=1777,nosuid,nodev" tmpfs /dev/shm
+    mount -t tmpfs -o "size=2G,mode=0700,uid=$jail_uid,gid=$jail_gid,nosuid,nodev" tmpfs "$jail_home"
+
+    install -d -o "$jail_uid" -g "$jail_gid" -m 0700 \
+        "$jail_home/.config" \
+        "$jail_home/.config/gtk-3.0" \
+        "$jail_home/.config/BraveSoftware" \
+        "$jail_home/.config/BraveSoftware/Brave-Origin" \
+        "$jail_home/.config/BraveSoftware/Brave-Origin/Default" \
+        "$jail_home/.cache" \
+        "$jail_home/.local" \
+        "$jail_home/.local/share" \
+        "$jail_home/.local/state" \
+        "$jail_home/Downloads"
+
+    install -o "$jail_uid" -g "$jail_gid" -m 0600 /dev/stdin "$jail_home/.config/gtk-3.0/settings.ini" <<EOF
+[Settings]
+gtk-theme-name=Adwaita-dark
+gtk-icon-theme-name=Adwaita
+gtk-font-name=Adwaita Sans 11
+gtk-cursor-theme-name=Bibata-Modern-Amber
+gtk-application-prefer-dark-theme=1
+EOF
+
+    incognito_flag=""
+    if [ "$mode" = run ]; then
+        incognito_flag="--incognito"
+    fi
+
+    install -o "$jail_uid" -g "$jail_gid" -m 0600 /dev/stdin "$jail_home/.config/brave-origin-flags.conf" <<EOF
+--ozone-platform=wayland
+--enable-features=UseOzonePlatform,VaapiVideoEncoder,VaapiVideoDecoder,CanvasOopRasterization,VaapiIgnoreDriverChecks,VaapiVideoDecodeLinuxGL,WebUIDarkMode
+--force-dark-mode
+--disable-gpu-memory-buffer-video-frames
+--password-store=basic
+--no-default-browser-check
+--no-first-run
+--skip-origin-startup-dialog
+$incognito_flag
+EOF
+
+    profile_root="$jail_home/.config/BraveSoftware/Brave-Origin"
+    if [ -r "$tpl_dir/Default/Preferences" ]; then
+        cp -a "$tpl_dir/." "$profile_root/"
+        chown -R "$jail_uid:$jail_gid" "$profile_root"
+    else
+        install -o "$jail_uid" -g "$jail_gid" -m 0600 /dev/stdin "$profile_root/Local State" <<EOF
+{"brave":{"origin":{"free_tier_accepted":true}}}
+EOF
+        install -o "$jail_uid" -g "$jail_gid" -m 0600 /dev/stdin "$profile_root/Default/Preferences" <<EOF
+{"brave":{"origin":{"free_tier_accepted":true}},"webrtc":{"ip_handling_policy":"disable_non_proxied_udp","multiple_routes_enabled":false,"nonproxied_udp_enabled":false},"browser":{"has_seen_welcome_page":true}}
+EOF
+    fi
+    install -o "$jail_uid" -g "$jail_gid" -m 0600 /dev/null "$profile_root/First Run"
+
+    browser_rc=0
+    env -i \
+        HOME="$jail_home" \
+        USER="$jail_user" \
+        LOGNAME="$jail_user" \
+        PATH="/usr/bin" \
+        LANG="$caller_lang" \
+        XDG_RUNTIME_DIR="/run/pvpn-runtime" \
+        XDG_SESSION_TYPE="wayland" \
+        WAYLAND_DISPLAY="$wayland_display" \
+        XDG_CONFIG_HOME="$jail_home/.config" \
+        XDG_CACHE_HOME="$jail_home/.cache" \
+        XDG_DATA_HOME="$jail_home/.local/share" \
+        XDG_STATE_HOME="$jail_home/.local/state" \
+        XCURSOR_THEME="Bibata-Modern-Amber" \
+        GTK_THEME="Adwaita:dark" \
+        GTK_USE_PORTAL="0" \
+        DBUS_SESSION_BUS_ADDRESS="disabled:" \
+        DBUS_SYSTEM_BUS_ADDRESS="disabled:" \
+        PULSE_SERVER="$pulse_env" \
+        PULSE_PROP_OVERRIDE="media.name='\''Brave Origin'\'' application.name='\''Brave Origin'\''" \
+        setpriv --reuid="$jail_uid" --regid="$jail_gid" --init-groups --inh-caps=-all \
+        /usr/bin/brave-origin "$@" || browser_rc=$?
+
+    kill "$guard_pid" 2>/dev/null || true
+    wait "$guard_pid" 2>/dev/null || true
+
+    if [ "$mode" = configure ]; then
+        /usr/bin/python3 - "$profile_root" "$tpl_dir" <<PYEOF
+import json, os, shutil, sys
+
+src, dst = sys.argv[1], sys.argv[2]
+staging = dst + ".new"
+backup = dst + ".old"
+
+def load_json(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def sanitize_local_state(d):
+    drop_top = {
+        "breadcrumbs", "core_p3a_metrics", "network_time", "optimization_guide",
+        "p3a", "session_id_generator_last_value", "signin", "subresource_filter",
+        "tab_stats", "ukm", "uninstall_metrics", "updateclientdata",
+        "user_experience_metrics", "was",
+    }
+    for k in list(d.keys()):
+        if k in drop_top or k.startswith("variations_"):
+            d.pop(k, None)
+    brave = d.setdefault("brave", {})
+    if isinstance(brave, dict):
+        for k in ("misc_metrics", "p3a", "referral", "stats", "onboarding",
+                  "new_tab_page", "image_metadata_stripper"):
+            brave.pop(k, None)
+        origin = brave.setdefault("origin", {})
+        if isinstance(origin, dict):
+            origin["free_tier_accepted"] = True
+    prof = d.get("profile")
+    if isinstance(prof, dict):
+        prof.pop("info_cache", None)
+        prof.pop("last_active_profiles", None)
+        prof.pop("metrics", None)
+    return d
+
+def sanitize_preferences(d):
+    drop_top = {
+        "autocomplete", "commerce_daily_metrics_last_update_time",
+        "countryid_at_install", "domain_diversity", "enterprise_profile_guid",
+        "gaia_cookie", "gcm", "google", "in_product_help", "media_router",
+        "ntp", "optimization_guide", "pinned_tabs", "saved_tab_groups",
+        "schedule_to_flush_to_disk", "sessions", "signin", "sync",
+        "brave_sync_v2", "total_passwords_available_for_account",
+        "total_passwords_available_for_profile",
+    }
+    for k in drop_top:
+        d.pop(k, None)
+
+    brave = d.setdefault("brave", {})
+    if isinstance(brave, dict):
+        for k in ("stats", "onboarding", "new_tab_page", "today", "p3a"):
+            brave.pop(k, None)
+        origin = brave.setdefault("origin", {})
+        if isinstance(origin, dict):
+            origin["free_tier_accepted"] = True
+
+    shields = d.get("brave_shields")
+    if isinstance(shields, dict):
+        for k in list(shields.keys()):
+            if k.startswith("p3a_"):
+                shields.pop(k, None)
+
+    media = d.get("media")
+    if isinstance(media, dict):
+        media.pop("device_id_salt", None)
+        media.pop("engagement", None)
+
+    sb = d.get("safebrowsing")
+    if isinstance(sb, dict):
+        sb.pop("event_timestamps", None)
+        sb.pop("metrics_last_log_time", None)
+
+    browser = d.setdefault("browser", {})
+    if isinstance(browser, dict):
+        browser["has_seen_welcome_page"] = True
+
+    webrtc = d.setdefault("webrtc", {})
+    if isinstance(webrtc, dict):
+        webrtc.setdefault("ip_handling_policy", "disable_non_proxied_udp")
+        if webrtc.get("ip_handling_policy") in ("", "default"):
+            webrtc["ip_handling_policy"] = "disable_non_proxied_udp"
+        webrtc["multiple_routes_enabled"] = False
+        webrtc["nonproxied_udp_enabled"] = False
+
+    prof = d.get("profile")
+    if isinstance(prof, dict):
+        for k in ("last_engagement_time", "exit_type", "exited_cleanly",
+                  "avatar_bubble_tutorial_shown", "background_password_check",
+                  "created_by_version", "creation_time"):
+            prof.pop(k, None)
+        cs = prof.get("content_settings")
+        if isinstance(cs, dict):
+            exc = cs.get("exceptions")
+            if isinstance(exc, dict):
+                wipe_cats = {
+                    "site_engagement", "media_engagement", "notifications",
+                    "geolocation", "durable_storage", "storage_access",
+                    "client_hints", "permission_autoblocking_data",
+                    "https_enforced", "local_network_access",
+                    "usb_chooser_data", "hid_chooser_data",
+                    "serial_chooser_data", "bluetooth_chooser_data",
+                    "file_system_access_chooser_data", "app_banner",
+                    "auto_select_certificate", "FederatedIdentityActiveSession",
+                    "FederatedIdentityIdentityProviderRegistration",
+                    "FederatedIdentityIdentityProviderSigninStatus",
+                    "FederatedIdentitySharing",
+                }
+                for cat, val in list(exc.items()):
+                    if cat in wipe_cats:
+                        exc[cat] = {}
+                    elif isinstance(val, dict):
+                        kept = {}
+                        for pat, rule in val.items():
+                            if pat == "*,*" or "[*." in pat:
+                                if isinstance(rule, dict):
+                                    rule = dict(rule)
+                                    rule.pop("last_modified", None)
+                                kept[pat] = rule
+                        exc[cat] = kept
+    return d
+
+if os.path.exists(staging):
+    shutil.rmtree(staging)
+os.makedirs(os.path.join(staging, "Default"), mode=0o700, exist_ok=True)
+
+ls_data = sanitize_local_state(load_json(os.path.join(src, "Local State")))
+pref_data = sanitize_preferences(load_json(os.path.join(src, "Default", "Preferences")))
+
+with open(os.path.join(staging, "Local State"), "w", encoding="utf-8") as f:
+    json.dump(ls_data, f, indent=2, sort_keys=True)
+with open(os.path.join(staging, "Default", "Preferences"), "w", encoding="utf-8") as f:
+    json.dump(pref_data, f, indent=2, sort_keys=True)
+
+ext_src = os.path.join(src, "Default", "Extensions")
+if os.path.isdir(ext_src) and os.listdir(ext_src):
+    for sub in ("Extensions", "Extension Rules", "Extension State", "Local Extension Settings"):
+        sp = os.path.join(src, "Default", sub)
+        if os.path.isdir(sp):
+            shutil.copytree(sp, os.path.join(staging, "Default", sub))
+
+os.chmod(staging, 0o700)
+if os.path.exists(backup):
+    shutil.rmtree(backup)
+if os.path.exists(dst):
+    os.rename(dst, backup)
+os.rename(staging, dst)
+if os.path.exists(backup):
+    shutil.rmtree(backup)
+print("pvpn-browser: saved sanitized settings template to " + dst)
+PYEOF
+    fi
+
+    exit "$browser_rc"
+' pvpn-inner "$mode" "$target_uid" "$target_gid" "$jail_uid" "$jail_gid" "$jail_user" "$jail_home" "$runtime_dir" "$wayland_display" "$pulse_sock" "$tpl_dir" "${LANG:-C.UTF-8}" "$@" || rc=$?
+
+exit "$rc"

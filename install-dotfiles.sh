@@ -23,6 +23,8 @@ install_all_no_sudo() {
 install_all_sudo() {
     # Root-owned copies, not stow symlinks: see battery-optimizations/install.sh.
     sudo sh "$dir/battery-optimizations/install.sh"
+    "$dir/privacy/install.sh"
+    "$dir/pvpn/install.sh"
     sudo stow -d "$dir" -t /usr/share/grub/themes/ grub-theme
 }
 
@@ -33,7 +35,7 @@ do
     case $key in
         -a|--all)
             install_all_no_sudo
-            echo "Note: battery-optimizations and grub-theme require sudo, skipping installation."
+            echo "Note: battery-optimizations, privacy, pvpn, and grub-theme require sudo, skipping installation."
             ;;
 
         -s|--sudo)

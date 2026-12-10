@@ -1,0 +1,6 @@
+# Root files, never stowed. Install or update with ./install.sh (--uninstall to remove).
+\.stow-local-ignore
+pvpn-browser
+install\.sh
+org\.ani\.pvpn\.policy
+wayland-guard\.c
