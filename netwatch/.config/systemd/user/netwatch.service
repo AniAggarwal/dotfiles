@@ -1,0 +1,10 @@
+[Unit]
+Description=Log Wi-Fi link and reachability changes locally (netwatch)
+
+[Service]
+ExecStart=%h/bin/netwatch
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

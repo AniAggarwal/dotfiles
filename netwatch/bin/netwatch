@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# netwatch: log Wi-Fi link + reachability every 5 s to a local file, so drops are
+# recorded even while the network (or anything cloud-based) is down.
+# Log: ~/.local/state/netwatch/netwatch.log   (one line per change, plus a heartbeat every 5 min)
+set -u
+dev=${NETWATCH_DEV:-wlan0}
+dir=${XDG_STATE_HOME:-$HOME/.local/state}/netwatch
+mkdir -p "$dir"
+log=$dir/netwatch.log
+prev="" ; last_hb=0
+while true; do
+  link=$(iw dev "$dev" link 2>/dev/null)
+  if [[ $link == *"Not connected"* || -z $link ]]; then
+    state="wifi=down"
+  else
+    ssid=$(awk -F': ' '/SSID/{print $2}' <<<"$link")
+    bssid=$(awk '/Connected to/{print $3}' <<<"$link")
+    freq=$(awk '/freq/{print $2}' <<<"$link")
+    sig=$(awk '/signal/{print $2}' <<<"$link")
+    gw=$(ip -4 route show default dev "$dev" 2>/dev/null | awk '{print $3; exit}')
+    gw_ok=down; [[ -n $gw ]] && ping -c1 -W1 -I "$dev" "$gw" >/dev/null 2>&1 && gw_ok=up
+    net_ok=down; ping -c1 -W2 -I "$dev" 1.1.1.1 >/dev/null 2>&1 && net_ok=up
+    state="wifi=up ssid=$ssid bssid=$bssid freq=$freq gw=$gw_ok internet=$net_ok"
+    # signal changes constantly; log it but don't count it as a state change
+    detail=" signal=${sig}dBm"
+  fi
+  now=$(date +%s)
+  if [[ $state != "$prev" ]]; then
+    reason=$(journalctl -u iwd --since "-10s" -o cat 2>/dev/null | grep -E "Deauth|disconnect-info|connect-failed" | tail -1)
+    echo "$(date -Is) CHANGE $state${detail:-}${reason:+ | iwd: $reason}" >>"$log"
+    prev=$state; last_hb=$now
+  elif (( now - last_hb >= 300 )); then
+    echo "$(date -Is) ok $state${detail:-}" >>"$log"; last_hb=$now
+  fi
+  detail=""
+  sleep 5
+done
