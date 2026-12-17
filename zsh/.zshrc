@@ -11,7 +11,37 @@
 # remove / so that ctrl+w deletes only to /
 # original: WORDCHARS='*?_-.[]~=/&;!#$%^(){}<>'
 WORDCHARS='*?_-.[]~=&;!#$%^(){}<>'
-HISTFILE=~/.histfile
+export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
+
+HISTFILE="${XDG_STATE_HOME}/zsh/history"
+export LESSHISTFILE=-
+export PYTHON_HISTORY="${XDG_STATE_HOME}/python/history"
+export CUDA_CACHE_PATH="${XDG_CACHE_HOME}/nv"
+export CUPY_CACHE_DIR="${XDG_CACHE_HOME}/cupy"
+export TRITON_CACHE_DIR="${XDG_CACHE_HOME}/triton"
+export NPM_CONFIG_USERCONFIG="${XDG_CONFIG_HOME}/npm/npmrc"
+export NPM_CONFIG_CACHE="${XDG_CACHE_HOME}/npm"
+export NODE_REPL_HISTORY="${XDG_STATE_HOME}/node_repl_history"
+export IPYTHONDIR="${XDG_CONFIG_HOME}/ipython"
+export MATPLOTLIBRC="${XDG_CONFIG_HOME}/matplotlib"
+export JUPYTER_CONFIG_DIR="${XDG_CONFIG_HOME}/jupyter"
+export SQLITE_HISTORY="${XDG_STATE_HOME}/sqlite_history"
+export PSQL_HISTORY="${XDG_STATE_HOME}/psql_history"
+export GOPATH="${XDG_DATA_HOME}/go"
+export GOMODCACHE="${XDG_CACHE_HOME}/go/mod"
+export GRADLE_USER_HOME="${XDG_DATA_HOME}/gradle"
+export TEXMFVAR="${XDG_CACHE_HOME}/texlive/texmf-var"
+export TEXMFCONFIG="${XDG_CONFIG_HOME}/texlive/texmf-config"
+export TEXMFHOME="${XDG_DATA_HOME}/texmf"
+export BUNDLE_USER_CONFIG="${XDG_CONFIG_HOME}/bundle"
+export BUNDLE_USER_CACHE="${XDG_CACHE_HOME}/bundle"
+export BUNDLE_USER_PLUGIN="${XDG_DATA_HOME}/bundle"
+# Activate on new NVMe (kept at ~/.cargo and ~/.rustup on arrakis to avoid disrupting active Rust builds):
+# export CARGO_HOME="${XDG_DATA_HOME}/cargo"
+# export RUSTUP_HOME="${XDG_DATA_HOME}/rustup"
 HISTSIZE=10000
 SAVEHIST=10000
 # Using case insensitive completion
@@ -25,6 +55,7 @@ export MANPAGER='nvim +Man!'
 export PATH="$HOME/bin:$PATH"
 export PATH="$HOME/.local/bin:$PATH"
 export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="${GOPATH}/bin:$PATH"
 export MAMBA_ROOT_PREFIX="/home/ani/micromamba"
 # export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/ssh-agent.socket"
 # Kitty's ssh kitten copies shell config to the remote, so the above line
@@ -69,6 +100,8 @@ setopt INC_APPEND_HISTORY
 setopt HIST_FIND_NO_DUPS
 # Don't add duplicates to hist file
 setopt HIST_IGNORE_DUPS
+# Don't record commands prefixed with a leading space
+setopt HIST_IGNORE_SPACE
 # Use #, ~, ^ as patterns. Raise error if no match
 setopt extendedglob nomatch
 # Allow tab completion on hidden files
@@ -228,4 +261,5 @@ eval "$(starship init zsh)"
 # Completes measurement of zsh startup speed
 # zprof
 
-fpath+=~/.zfunc; autoload -Uz compinit; compinit
+mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
+fpath+=~/.zfunc; autoload -Uz compinit; compinit -d "${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump-$ZSH_VERSION"

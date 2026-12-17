@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Weekly package update and Arch Security Tracker CVE check (SOC 2 CC7.1 evidence).
+set -uo pipefail
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/arch-audit"
+(
+    umask 077
+    mkdir -p -m 700 "$state_dir"
+)
+log="$state_dir/last-check.log"
+history="$state_dir/history.log"
+ts="$(date --iso-8601=seconds)"
+
+updates=""
+pending=0
+if command -v checkupdates >/dev/null 2>&1; then
+    updates="$(checkupdates 2>/dev/null)"
+    rc=$?
+    if (( rc == 0 )) && [[ -n "$updates" ]]; then
+        pending="$(printf '%s\n' "$updates" | wc -l)"
+    elif (( rc == 1 )); then
+        pending="err"
+    fi
+fi
+
+cves=""
+cve_count=0
+high_cves=""
+if command -v arch-audit >/dev/null 2>&1; then
+    cves="$(arch-audit -u 2>/dev/null || true)"
+    if [[ -n "$cves" ]]; then
+        cve_count="$(printf '%s\n' "$cves" | wc -l)"
+        high_cves="$(printf '%s\n' "$cves" | rg -i 'critical|high' || true)"
+    fi
+else
+    cve_count="uninstalled"
+fi
+
+(
+    umask 077
+    {
+        printf '=== %s ===\n' "$ts"
+        printf 'Pending updates: %s\n' "$pending"
+        [[ -n "$updates" ]] && printf '%s\n' "$updates"
+        printf '\nUpgradable CVEs (arch-audit -u): %s\n' "$cve_count"
+        [[ -n "$cves" ]] && printf '%s\n' "$cves"
+    } >"$log"
+    printf '%s pending=%s upgradable_cves=%s\n' "$ts" "$pending" "$cve_count" >>"$history"
+)
+
+if [[ -n "$high_cves" && -x "$HOME/bin/agent-inbox" ]]; then
+    "$HOME/bin/agent-inbox" send --from arch-audit \
+        "arch-audit: High/Critical upgradable package CVE(s)" \
+        "Found upgradable High/Critical CVEs at $ts:
+
+\`\`\`
+$high_cves
+\`\`\`
+
+Run \`sudo pacman -Syu\` and \`arch-audit -u\`. Full log: \`$log\`" >/dev/null 2>&1 || true
+fi

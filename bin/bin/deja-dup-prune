@@ -1,0 +1,44 @@
+#!/usr/bin/bash
+# Enforce GFS milestone retention on Déjà Dup's restic repository:
+#   30 daily + 6 monthly + 2 yearly snapshots.
+# Déjà Dup's own delete-after is set to 0 (Forever) so it doesn't wipe >30d milestones.
+set -euo pipefail
+
+# Defer quietly (exit 75 -> systemd retries in 15m) if KeePassXC Secret Service is locked,
+# so we don't pop an unlock prompt behind hyprlock or trigger journal-notify errors.
+alias_path=$(busctl --user call org.freedesktop.secrets /org/freedesktop/secrets \
+    org.freedesktop.Secret.Service ReadAlias s default 2>/dev/null | sed -nE 's/^o "(.+)"$/\1/p' || true)
+if [[ -z $alias_path || $alias_path == / ]]; then
+    echo "deja-dup-prune: Secret Service locked; deferring."
+    exit 75
+fi
+
+# Defer if Déjà Dup itself or another restic command is active.
+if pgrep -u "$UID" -f 'deja-dup --backup|(^|/)restic ' >/dev/null 2>&1; then
+    echo "deja-dup-prune: backup or restic already running; deferring."
+    exit 75
+fi
+
+remote=$(gsettings get org.gnome.DejaDup.Rclone remote | tr -d "'")
+folder=$(gsettings get org.gnome.DejaDup.Rclone folder | tr -d "'")
+[[ -n $remote && -n $folder ]] || { echo "deja-dup-prune: missing rclone remote/folder in org.gnome.DejaDup.Rclone" >&2; exit 1; }
+folder=${folder/\$HOSTNAME/$(uname -n)}
+
+export RESTIC_REPOSITORY="rclone:${remote}:${folder}"
+export RESTIC_PASSWORD_COMMAND="secret-tool lookup owner deja-dup type passphrase"
+
+extra_args=(--prune)
+if [[ ${1:-} == --dry-run || ${1:-} == -n ]]; then
+    extra_args=(--dry-run)
+fi
+
+exec restic \
+    --cleanup-cache \
+    --cache-dir="${XDG_CACHE_HOME:-$HOME/.cache}/deja-dup/restic" \
+    --option=rclone.program=rclone \
+    forget \
+    --group-by=host \
+    --keep-daily 30 \
+    --keep-monthly 6 \
+    --keep-yearly 2 \
+    "${extra_args[@]}"

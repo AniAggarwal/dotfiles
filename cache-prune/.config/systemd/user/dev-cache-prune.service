@@ -1,0 +1,11 @@
+[Unit]
+Description=Biweekly developer cache prune and build-artifact backup tagger
+ConditionACPower=true
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/dev-cache-prune
+TimeoutStartSec=2h
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle

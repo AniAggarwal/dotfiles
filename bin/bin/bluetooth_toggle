@@ -18,9 +18,13 @@ notify() {
 
 case "$ACTION" in
     on)
-        systemctl start bluetooth.service || exit 1
         if [[ "$RFKILL" == "true" ]]; then
             rfkill unblock bluetooth || exit 1
+        fi
+        systemctl start bluetooth.service || exit 1
+        if ! output=$(bluetoothctl power on 2>&1); then
+            notify critical "Bluetooth" "Failed to power on Bluetooth: $output"
+            exit 1
         fi
         notify normal "Bluetooth" "Turned Bluetooth on" || true
         ;;

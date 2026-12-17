@@ -1,5 +1,17 @@
 .env
+.env.*
+.env*.local
 .secrets
+.secrets*
+*.pem
+*.key
+*.kdbx
+id_*
+credentials*
+*.token
+.netrc
+auth.json
+.aliases.local
 __pycache__/
 themes/.config/themes/current
 themes/.config/themes/kitty.conf

@@ -33,6 +33,10 @@ PanelWindow {
     readonly property bool settled: visible && !!current && !busy
     readonly property bool hoverWithin: hover.hovered || !!current?.hoveredChildMenu
     readonly property real panelY: bar.height + BarStyle.popupGap
+    readonly property real padX: current ? Math.round(current.panelWidth * BarStyle.popupHoverPad) : 0
+    readonly property real padY: current ? Math.round(heightOf(current) * BarStyle.popupHoverPad) : 0
+    readonly property real maskLeft: current ? Math.max(0, current.panelX - padX) : 0
+    readonly property real maskRight: current ? Math.min(width, current.panelX + current.panelWidth + padX) : 0
 
     // The popup whose content is on screen: `current`, or the one fading out.
     property BarPopup showing
@@ -60,6 +64,12 @@ PanelWindow {
 
     function heightOf(popup) {
         return Math.min(popup.panelHeight, BarStyle.popupMaxHeight);
+    }
+
+    function insidePanel(point) {
+        return !!current
+            && point.x >= current.panelX && point.x <= current.panelX + current.panelWidth
+            && point.y >= panelY && point.y <= panelY + heightOf(current);
     }
 
     function stopTimers() {
@@ -206,15 +216,16 @@ PanelWindow {
     screen: bar.screen
     anchors { top: true; left: true; right: true }
     margins { top: bar.margins.top; left: bar.margins.left; right: bar.margins.right }
-    implicitHeight: panelY + BarStyle.popupMaxHeight + BarStyle.popupSlack
+    implicitHeight: panelY + BarStyle.popupMaxHeight
+        + Math.max(BarStyle.popupSlack, Math.ceil(BarStyle.popupMaxHeight * BarStyle.popupHoverPad))
     exclusionMode: ExclusionMode.Ignore
-    // Input goes to where the panel will be from the moment it starts to open, so the pointer can
-    // travel from the chip into a panel that is still unfolding. The bar itself stays uncovered.
+    // Input goes to where the panel will be plus a 10% hover margin (bridging popupGap up to the
+    // bar) so straying slightly outside does not close it. The bar itself stays uncovered.
     mask: Region {
-        x: host.current ? host.current.panelX : 0
-        y: host.panelY
-        width: host.current ? host.current.panelWidth : 0
-        height: host.current ? host.heightOf(host.current) : 0
+        x: host.maskLeft
+        y: host.bar.height
+        width: host.current ? Math.max(0, host.maskRight - host.maskLeft) : 0
+        height: host.current ? (host.panelY - host.bar.height) + host.heightOf(host.current) + host.padY : 0
     }
     WlrLayershell.namespace: "ani-bar-popup"
     WlrLayershell.layer: WlrLayer.Overlay
@@ -362,11 +373,18 @@ PanelWindow {
                 hoverClose.restart()
         }
 
-        // Passive: observes presses without stealing them from the controls inside.
+        // Passive: pins on a press inside the panel; closes on a press in the outer hover margin.
         PointHandler {
             acceptedButtons: Qt.AllButtons
-            enabled: !!host.current && host.current.pinnable && !host.pinned
-            onActiveChanged: if (active) host.pinned = true
+            enabled: !!host.current
+            onActiveChanged: {
+                if (!active || !host.current)
+                    return;
+                if (!host.insidePanel(point.position))
+                    host.close();
+                else if (host.current.pinnable && !host.pinned)
+                    host.pinned = true;
+            }
         }
 
         Rectangle {

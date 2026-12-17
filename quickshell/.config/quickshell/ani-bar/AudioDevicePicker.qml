@@ -13,17 +13,34 @@ Basic.ComboBox {
     required property string label
     required property PwNode device
     required property list<PwNode> devices
+    property var profiles: []
     property bool input: false
     property bool compact: false
     readonly property BarState theme: panel.theme
     readonly property bool popupHovered: popup.visible && listHover.hovered
     readonly property string deviceName: device ? device.description || device.name : ""
+    readonly property var entries: devices.map(node => ({
+        name: node.description || node.name,
+        value: node,
+        node: node,
+        kind: "",
+        card: "",
+        profile: ""
+    })).concat(profiles.map(entry => ({
+        name: entry.name,
+        value: entry.card + ":" + entry.profile,
+        node: null,
+        kind: entry.kind || "",
+        card: entry.card,
+        profile: entry.profile
+    })))
     signal deviceSelected(PwNode device)
+    signal profileSelected(string card, string profile)
 
-    function iconFor(node) {
+    function iconFor(node, kind) {
         if (input)
             return BarStyle.icons.microphone;
-        switch (BarStyle.outputKind(node)) {
+        switch (kind || BarStyle.outputKind(node)) {
         case "bluetooth": return BarStyle.icons.bluetoothAudio;
         case "headphones": return BarStyle.icons.headphones;
         case "hdmi": return BarStyle.glyph(0xF0379);
@@ -39,14 +56,22 @@ Basic.ComboBox {
     leftPadding: compact ? 8 : 0
     rightPadding: 25
 
-    model: devices.map(node => ({ name: node.description || node.name, node: node }))
+    model: entries
     textRole: "name"
-    valueRole: "node"
+    valueRole: "value"
     currentValue: device
     Accessible.name: label + (deviceName ? ", " + deviceName : "")
     // Pin the panel when the ComboBox consumes the press.
     onPressedChanged: if (pressed && panel.active) panel.host.pinned = true
-    onActivated: index => deviceSelected(valueAt(index))
+    onActivated: index => {
+        const entry = picker.entries[index];
+        if (!entry)
+            return;
+        if (entry.node)
+            deviceSelected(entry.node);
+        else if (entry.card && entry.profile)
+            profileSelected(entry.card, entry.profile);
+    }
 
     background: Rectangle {
         radius: BarStyle.radius.control
@@ -116,7 +141,7 @@ Basic.ComboBox {
         id: option
         required property int index
         required property var model
-        readonly property bool selected: picker.currentIndex === index
+        readonly property bool selected: !!model.node && model.node === picker.device
 
         width: ListView.view.width
         implicitHeight: 36
@@ -136,7 +161,7 @@ Basic.ComboBox {
             spacing: 8
 
             Icon {
-                text: picker.iconFor(option.model.node)
+                text: picker.iconFor(option.model.node, option.model.kind)
                 size: 15
                 color: option.selected ? picker.theme.accent : picker.theme.secondary
             }

@@ -55,7 +55,12 @@ Scope {
     property real gpuMemoryUsed: -1
     property real gpuMemoryTotal: -1
     property real gpuPower: -1
-    // Compute apps holding VRAM: [{pid, name, megabytes}]. Only queried when wanted.
+    property real gpuPowerLimit: -1
+    property real gpuEncoder: -1
+    property real gpuDecoder: -1
+    // Bumped when an async nvidia-smi call finishes so dials repaint right away.
+    property int gpuRevision: 0
+    // Graphics and compute apps holding the dGPU: [{pid, name, megabytes}]. Only queried when wanted.
     property bool gpuAppsWanted: false
     property var gpuApps: []
 
@@ -252,8 +257,9 @@ Scope {
         if (gpuActive) {
             queryGpu();
         } else {
-            gpuUtil = gpuTemperature = gpuMemoryUsed = gpuMemoryTotal = gpuPower = -1;
+            gpuUtil = gpuTemperature = gpuMemoryUsed = gpuMemoryTotal = gpuPower = gpuPowerLimit = gpuEncoder = gpuDecoder = -1;
             gpuApps = [];
+            gpuRevision++;
         }
     }
     onGpuAppsWantedChanged: gpuAppsWanted ? queryGpu() : gpuApps = []
@@ -282,7 +288,8 @@ Scope {
 
     // nvidia-smi resets the dGPU's runtime-suspend timer, so an idle GPU is polled slowly.
     Timer {
-        interval: stats.gpuUtil > 0 || stats.gpuAppsWanted ? stats.gpuBusyInterval : stats.gpuIdleInterval
+        interval: stats.gpuUtil > 0 || stats.gpuEncoder > 0 || stats.gpuDecoder > 0 || stats.detail
+            ? stats.gpuBusyInterval : stats.gpuIdleInterval
         repeat: true
         running: stats.active && stats.gpuActive
         onTriggered: stats.queryGpu()
@@ -379,33 +386,56 @@ Scope {
 
     Process {
         id: gpuTelemetry
-        command: ["nvidia-smi", "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw",
+        command: ["nvidia-smi",
+            "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total,power.draw,enforced.power.limit,utilization.encoder,utilization.decoder",
             "--format=csv,noheader,nounits"]
         stdout: StdioCollector {
             onStreamFinished: {
                 const values = text.trim().split(",").map(value => Number(value.trim()));
-                if (values.length < 5 || !Number.isFinite(values[0]) || !stats.gpuActive)
+                if (values.length < 8 || !Number.isFinite(values[0]) || !stats.gpuActive)
                     return;
                 stats.gpuUtil = values[0];
-                stats.gpuTemperature = Number.isFinite(values[1]) ? values[1] : -1;
+                stats.gpuTemperature = Number.isFinite(values[1]) ? Math.round(values[1]) : -1;
                 stats.gpuMemoryUsed = Number.isFinite(values[2]) ? values[2] / 1024 : -1;
                 stats.gpuMemoryTotal = Number.isFinite(values[3]) ? values[3] / 1024 : -1;
                 stats.gpuPower = Number.isFinite(values[4]) ? values[4] : -1;
+                stats.gpuPowerLimit = Number.isFinite(values[5]) && values[5] > 0 ? values[5] : -1;
+                stats.gpuEncoder = Number.isFinite(values[6]) ? values[6] : -1;
+                stats.gpuDecoder = Number.isFinite(values[7]) ? values[7] : -1;
+                stats.gpuRevision++;
             }
         }
     }
 
     Process {
         id: gpuAppList
-        command: ["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"]
+        command: ["nvidia-smi", "-q", "-d", "PIDS"]
         stdout: StdioCollector {
             onStreamFinished: {
                 if (!stats.gpuActive || !stats.gpuAppsWanted)
                     return;
-                stats.gpuApps = text.trim().split("\n").filter(line => line).map(line => {
-                    const [pid, name, used] = line.split(",").map(field => field.trim());
-                    return { pid: Number(pid), name: name.split("/").pop(), megabytes: Number(used) };
-                }).filter(app => Number.isFinite(app.pid) && Number.isFinite(app.megabytes));
+                const apps = [];
+                let current = null;
+                for (const line of text.split("\n")) {
+                    const pidMatch = line.match(/^\s*Process ID\s*:\s*(\d+)/);
+                    if (pidMatch) {
+                        current = { pid: Number(pidMatch[1]), name: "", megabytes: 0 };
+                        apps.push(current);
+                        continue;
+                    }
+                    if (!current)
+                        continue;
+                    const nameMatch = line.match(/^\s*Name\s*:\s*(.+)/);
+                    if (nameMatch) {
+                        current.name = nameMatch[1].trim().split("/").pop();
+                        continue;
+                    }
+                    const memMatch = line.match(/^\s*Used GPU Memory\s*:\s*(\d+)/);
+                    if (memMatch)
+                        current.megabytes = Number(memMatch[1]);
+                }
+                stats.gpuApps = apps.filter(app => app.name !== "");
+                stats.gpuRevision++;
             }
         }
     }

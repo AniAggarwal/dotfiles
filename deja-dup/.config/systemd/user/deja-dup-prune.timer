@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly GFS retention prune for Déjà Dup restic backups
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

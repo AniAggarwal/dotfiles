@@ -9,10 +9,13 @@
  *   1. On the Wayland socket:
  *      - Rewrites every xdg_toplevel.set_title request to "Brave Origin" so
  *        compositor IPC (e.g. hyprctl clients) never sees open tab titles.
- *      - Masks clipboard manager globals (wl_data_device_manager,
- *        zwp_primary_selection_device_manager_v1, gtk_primary_selection_device_manager,
- *        zwlr_data_control_manager_v1, ext_data_control_manager_v1) in-place in
- *        wl_registry.global so Chromium uses its internal in-memory clipboard.
+ *      - Masks primary-selection and data-control globals
+ *        (zwp_primary_selection_device_manager_v1,
+ *        gtk_primary_selection_device_manager, zwlr_data_control_manager_v1,
+ *        ext_data_control_manager_v1) in wl_registry.global and bind.
+ *      - Allows wl_data_device_manager to bind so Chromium initializes its
+ *        drag controller, while filtering wl_data_device / wl_data_source /
+ *        wl_data_offer so clipboard and cross-client drags stay isolated.
  *   2. On the optional PulseAudio socket:
  *      - Raw bidirectional stream + SCM_RIGHTS (memfd) passthrough to the host's
  *        pipewire-pulse socket.
@@ -30,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -38,9 +42,11 @@
 #define MAX_CONNS 32
 #define MAX_OBJS 65536
 #define INBUF_SIZE 65536
-#define OUTBUF_SIZE 262144
+#define OUTBUF_SIZE 524288
 #define MAX_FDS 256
 #define MAX_SEND_FDS 28
+#define WL_SERVER_ID_START 0xff000000u
+#define MIME_TAG_LEN 24u
 
 enum obj_kind {
     OBJ_NONE = 0,
@@ -48,6 +54,14 @@ enum obj_kind {
     OBJ_XDG_WM_BASE = 2,
     OBJ_XDG_SURFACE = 3,
     OBJ_XDG_TOPLEVEL = 4,
+    OBJ_WL_DATA_DEVICE_MANAGER = 5,
+    OBJ_WL_DATA_DEVICE = 6,
+    OBJ_WL_DATA_SOURCE = 7,
+};
+
+enum srv_obj_kind {
+    SRV_OBJ_NONE = 0,
+    SRV_OBJ_WL_DATA_OFFER = 1,
 };
 
 struct channel {
@@ -65,11 +79,13 @@ struct conn {
     int sfd;
     bool raw_passthrough;
     uint8_t obj_type[MAX_OBJS];
+    uint8_t srv_obj_type[MAX_OBJS];
     struct channel c2s;
     struct channel s2c;
 };
 
 static volatile sig_atomic_t g_stop = 0;
+static char g_mime_tag[MIME_TAG_LEN + 1];
 
 static void on_signal(int sig) {
     (void)sig;
@@ -122,8 +138,7 @@ static int process_raw(struct channel *ch) {
 }
 
 static bool is_blocked_global(const char *iface) {
-    return strcmp(iface, "wl_data_device_manager") == 0 ||
-           strcmp(iface, "zwp_primary_selection_device_manager_v1") == 0 ||
+    return strcmp(iface, "zwp_primary_selection_device_manager_v1") == 0 ||
            strcmp(iface, "gtk_primary_selection_device_manager") == 0 ||
            strcmp(iface, "zwlr_data_control_manager_v1") == 0 ||
            strcmp(iface, "ext_data_control_manager_v1") == 0;
@@ -147,6 +162,8 @@ static int process_s2c(struct conn *c) {
         if (off + sz > ch->inlen)
             break;
 
+        bool replaced = false;
+
         /* wl_display.delete_id(id) */
         if (sender == 1 && op == 1 && sz == 12) {
             uint32_t del_id = read_u32(msg + 8);
@@ -167,8 +184,88 @@ static int process_s2c(struct conn *c) {
                 }
             }
         }
+        /* wl_data_device.data_offer(new_id id) */
+        else if (sender < MAX_OBJS && c->obj_type[sender] == OBJ_WL_DATA_DEVICE &&
+                 op == 0 && sz == 12) {
+            uint32_t id = read_u32(msg + 8);
+            if (id >= WL_SERVER_ID_START && (id - WL_SERVER_ID_START) < MAX_OBJS)
+                c->srv_obj_type[id - WL_SERVER_ID_START] = SRV_OBJ_WL_DATA_OFFER;
+        }
+        /* wl_data_source events */
+        else if (sender < MAX_OBJS && c->obj_type[sender] == OBJ_WL_DATA_SOURCE) {
+            if (op == 0 && sz >= 12) {
+                /* wl_data_source.target(string? mime_type) */
+                uint32_t slen = read_u32(msg + 8);
+                if (slen == 0 && sz == 12) {
+                    /* NULL target: forward unchanged */
+                } else {
+                    uint32_t padded = (slen + 3u) & ~3u;
+                    if (slen > MIME_TAG_LEN && slen <= 4000u + MIME_TAG_LEN &&
+                        12u + padded == sz && msg[12u + slen - 1u] == '\0' &&
+                        memcmp(msg + 12, g_mime_tag, MIME_TAG_LEN) == 0) {
+                        uint32_t new_slen = slen - MIME_TAG_LEN;
+                        uint32_t new_padded = (new_slen + 3u) & ~3u;
+                        uint32_t new_sz = 12u + new_padded;
+                        uint8_t pkt[4096];
+                        write_u32(pkt + 0, sender);
+                        write_u32(pkt + 4, (new_sz << 16) | 0u);
+                        write_u32(pkt + 8, new_slen);
+                        memset(pkt + 12, 0, new_padded);
+                        memcpy(pkt + 12, msg + 12 + MIME_TAG_LEN, new_slen);
+                        if (outbuf_append(ch, pkt, new_sz) < 0)
+                            return -1;
+                        replaced = true;
+                    } else {
+                        uint8_t pkt[12];
+                        write_u32(pkt + 0, sender);
+                        write_u32(pkt + 4, (12u << 16) | 0u);
+                        write_u32(pkt + 8, 0u);
+                        if (outbuf_append(ch, pkt, sizeof(pkt)) < 0)
+                            return -1;
+                        replaced = true;
+                    }
+                }
+            } else if (op == 1 && sz >= 16) {
+                /* wl_data_source.send(string mime_type, fd fd): scrub mime, keep FD aligned */
+                uint32_t slen = read_u32(msg + 8);
+                uint32_t padded = (slen + 3u) & ~3u;
+                if (slen > 1 && 12u + padded == sz) {
+                    memset(msg + 12, 'x', slen - 1);
+                    msg[12 + slen - 1] = '\0';
+                }
+            }
+        }
+        /* wl_data_offer events (server-allocated IDs >= WL_SERVER_ID_START) */
+        else if (sender >= WL_SERVER_ID_START &&
+                 (sender - WL_SERVER_ID_START) < MAX_OBJS &&
+                 c->srv_obj_type[sender - WL_SERVER_ID_START] == SRV_OBJ_WL_DATA_OFFER) {
+            if (op == 0 && sz >= 16) {
+                /* wl_data_offer.offer(string mime_type) */
+                uint32_t slen = read_u32(msg + 8);
+                uint32_t padded = (slen + 3u) & ~3u;
+                if (slen > MIME_TAG_LEN && slen <= 4000u + MIME_TAG_LEN &&
+                    12u + padded == sz && msg[12u + slen - 1u] == '\0' &&
+                    memcmp(msg + 12, g_mime_tag, MIME_TAG_LEN) == 0) {
+                    uint32_t new_slen = slen - MIME_TAG_LEN;
+                    uint32_t new_padded = (new_slen + 3u) & ~3u;
+                    uint32_t new_sz = 12u + new_padded;
+                    uint8_t pkt[4096];
+                    write_u32(pkt + 0, sender);
+                    write_u32(pkt + 4, (new_sz << 16) | 0u);
+                    write_u32(pkt + 8, new_slen);
+                    memset(pkt + 12, 0, new_padded);
+                    memcpy(pkt + 12, msg + 12 + MIME_TAG_LEN, new_slen);
+                    if (outbuf_append(ch, pkt, new_sz) < 0)
+                        return -1;
+                    replaced = true;
+                } else {
+                    /* Drop host MIME offers */
+                    replaced = true;
+                }
+            }
+        }
 
-        if (outbuf_append(ch, msg, sz) < 0)
+        if (!replaced && outbuf_append(ch, msg, sz) < 0)
             return -1;
         off += sz;
     }
@@ -212,10 +309,16 @@ static int process_c2s(struct conn *c) {
             uint32_t slen = read_u32(msg + 12);
             uint32_t padded = (slen + 3u) & ~3u;
             if (slen > 0 && 16u + padded + 8u == sz && msg[16u + slen - 1u] == '\0') {
+                const char *iface = (const char *)(msg + 16);
                 uint32_t new_id = read_u32(msg + 16u + padded + 4u);
-                if (strcmp((const char *)(msg + 16), "xdg_wm_base") == 0 &&
-                    new_id < MAX_OBJS) {
+                if (slen >= 4 && is_blocked_global(iface)) {
+                    msg[16] = 'n';
+                    msg[17] = 'o';
+                    msg[18] = '_';
+                } else if (strcmp(iface, "xdg_wm_base") == 0 && new_id < MAX_OBJS) {
                     c->obj_type[new_id] = OBJ_XDG_WM_BASE;
+                } else if (strcmp(iface, "wl_data_device_manager") == 0 && new_id < MAX_OBJS) {
+                    c->obj_type[new_id] = OBJ_WL_DATA_DEVICE_MANAGER;
                 }
             }
         }
@@ -254,6 +357,95 @@ static int process_c2s(struct conn *c) {
                 if (outbuf_append(ch, pkt, sizeof(pkt)) < 0)
                     return -1;
                 replaced = true;
+            }
+        }
+        /* wl_data_device_manager */
+        else if (sender < MAX_OBJS && c->obj_type[sender] == OBJ_WL_DATA_DEVICE_MANAGER) {
+            if (op == 0 && sz == 12) {
+                /* create_data_source(new_id id) */
+                uint32_t id = read_u32(msg + 8);
+                if (id < MAX_OBJS)
+                    c->obj_type[id] = OBJ_WL_DATA_SOURCE;
+            } else if (op == 1 && sz == 16) {
+                /* get_data_device(new_id id, object seat) */
+                uint32_t id = read_u32(msg + 8);
+                if (id < MAX_OBJS)
+                    c->obj_type[id] = OBJ_WL_DATA_DEVICE;
+            }
+        }
+        /* wl_data_device */
+        else if (sender < MAX_OBJS && c->obj_type[sender] == OBJ_WL_DATA_DEVICE) {
+            if (op == 1 && sz == 16) {
+                /* Drop set_selection(source, serial) so host clipboard is never modified. */
+                replaced = true;
+            }
+        }
+        /* wl_data_source */
+        else if (sender < MAX_OBJS && c->obj_type[sender] == OBJ_WL_DATA_SOURCE) {
+            if (op == 0 && sz >= 16) {
+                /* offer(string mime_type): prefix with per-process random tag */
+                uint32_t slen = read_u32(msg + 8);
+                uint32_t padded = (slen + 3u) & ~3u;
+                if (slen > 0 && slen <= 4000u && 12u + padded == sz &&
+                    msg[12u + slen - 1u] == '\0') {
+                    uint32_t new_slen = slen + MIME_TAG_LEN;
+                    uint32_t new_padded = (new_slen + 3u) & ~3u;
+                    uint32_t new_sz = 12u + new_padded;
+                    uint8_t pkt[4096];
+                    write_u32(pkt + 0, sender);
+                    write_u32(pkt + 4, (new_sz << 16) | 0u);
+                    write_u32(pkt + 8, new_slen);
+                    memset(pkt + 12, 0, new_padded);
+                    memcpy(pkt + 12, g_mime_tag, MIME_TAG_LEN);
+                    memcpy(pkt + 12 + MIME_TAG_LEN, msg + 12, slen);
+                    if (outbuf_append(ch, pkt, new_sz) < 0)
+                        return -1;
+                }
+                replaced = true;
+            }
+        }
+        /* wl_data_offer (server-allocated IDs >= WL_SERVER_ID_START) */
+        else if (sender >= WL_SERVER_ID_START &&
+                 (sender - WL_SERVER_ID_START) < MAX_OBJS &&
+                 c->srv_obj_type[sender - WL_SERVER_ID_START] == SRV_OBJ_WL_DATA_OFFER) {
+            if (op == 0 && sz >= 16) {
+                /* accept(uint serial, string? mime_type) */
+                uint32_t serial = read_u32(msg + 8);
+                uint32_t slen = read_u32(msg + 12);
+                if (slen == 0 && sz == 16) {
+                    /* NULL mime_type: forward unchanged */
+                } else if (slen > 0 && slen <= 4000u) {
+                    uint32_t padded = (slen + 3u) & ~3u;
+                    if (16u + padded == sz && msg[16u + slen - 1u] == '\0') {
+                        uint32_t new_slen = slen + MIME_TAG_LEN;
+                        uint32_t new_padded = (new_slen + 3u) & ~3u;
+                        uint32_t new_sz = 16u + new_padded;
+                        uint8_t pkt[4096];
+                        write_u32(pkt + 0, sender);
+                        write_u32(pkt + 4, (new_sz << 16) | 0u);
+                        write_u32(pkt + 8, serial);
+                        write_u32(pkt + 12, new_slen);
+                        memset(pkt + 16, 0, new_padded);
+                        memcpy(pkt + 16, g_mime_tag, MIME_TAG_LEN);
+                        memcpy(pkt + 16 + MIME_TAG_LEN, msg + 16, slen);
+                        if (outbuf_append(ch, pkt, new_sz) < 0)
+                            return -1;
+                    }
+                    replaced = true;
+                } else {
+                    replaced = true;
+                }
+            } else if (op == 1 && sz >= 16) {
+                /* receive(string mime_type, fd fd): scrub mime, keep FD aligned */
+                uint32_t slen = read_u32(msg + 8);
+                uint32_t padded = (slen + 3u) & ~3u;
+                if (slen > 1 && 12u + padded == sz) {
+                    memset(msg + 12, 'x', slen - 1);
+                    msg[12 + slen - 1] = '\0';
+                }
+            } else if (op == 2 && sz == 8) {
+                /* destroy() */
+                c->srv_obj_type[sender - WL_SERVER_ID_START] = SRV_OBJ_NONE;
             }
         }
 
@@ -489,6 +681,13 @@ int main(int argc, char **argv) {
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() == 1)
         return 1;
 
+    uint64_t rnd = 0;
+    if (getrandom(&rnd, sizeof(rnd), 0) != (ssize_t)sizeof(rnd)) {
+        perror("wayland-guard: getrandom");
+        return 1;
+    }
+    snprintf(g_mime_tag, sizeof(g_mime_tag), "x-pvpn-%016llx-", (unsigned long long)rnd);
+
     char wl_upstream[PATH_MAX];
     char wl_listen[PATH_MAX];
     char pulse_upstream[PATH_MAX] = "";
@@ -566,7 +765,7 @@ int main(int argc, char **argv) {
                 continue;
 
             short cevents = 0;
-            if (!c->c2s.eof && c->c2s.outlen < OUTBUF_SIZE - INBUF_SIZE && c->c2s.nfds <= 192)
+            if (!c->c2s.eof && c->c2s.outlen <= OUTBUF_SIZE - (INBUF_SIZE * 3) && c->c2s.nfds <= 192)
                 cevents |= POLLIN;
             if (c->s2c.outlen > 0)
                 cevents |= POLLOUT;
@@ -578,7 +777,7 @@ int main(int argc, char **argv) {
             nfds++;
 
             short sevents = 0;
-            if (!c->s2c.eof && c->s2c.outlen < OUTBUF_SIZE - INBUF_SIZE && c->s2c.nfds <= 192)
+            if (!c->s2c.eof && c->s2c.outlen <= OUTBUF_SIZE - (INBUF_SIZE * 3) && c->s2c.nfds <= 192)
                 sevents |= POLLIN;
             if (c->c2s.outlen > 0)
                 sevents |= POLLOUT;

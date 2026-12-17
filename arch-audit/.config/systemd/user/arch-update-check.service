@@ -1,0 +1,8 @@
+[Unit]
+Description=Weekly Arch package update and CVE check
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/arch-update-check
+Nice=19
+IOSchedulingClass=idle

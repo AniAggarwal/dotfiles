@@ -1,0 +1,10 @@
+[Unit]
+Description=Biweekly developer cache prune
+
+[Timer]
+OnCalendar=Sun *-*-01..07,15..21 04:00
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

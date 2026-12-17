@@ -25,8 +25,15 @@ Scope {
     property bool preview: false
 
     readonly property string helper: "/usr/local/bin/privacy-switch"
-    readonly property var stateFiles: ["/etc/udev/rules.d/71-privacy-mic.rules", "/etc/udev/rules.d/90-privacy-camera.rules",
-        helper, "/usr/share/polkit-1/actions/org.ani.privacy-switch.policy"]
+    readonly property var stateFiles: [
+        "/etc/udev/rules.d/71-privacy-mic.rules",
+        "/etc/udev/rules.d/90-privacy-camera.rules",
+        helper,
+        "/usr/share/polkit-1/actions/org.ani.privacy-switch.policy",
+        "/usr/local/lib/privacy-switch/mic-lock",
+        "/usr/local/lib/privacy-switch/mic-guard.bpf.o",
+        "/etc/systemd/system/privacy-mic.service"
+    ]
 
     // As the system has them, from the last read.
     property bool micOff: false
@@ -84,10 +91,12 @@ Scope {
         }
         // Mute first: a capture already open keeps working after its access is revoked.
         if (action === "mic-off") {
-            keptMuted = sources.filter(node => node.audio?.muted).map(node => node.name);
+            unmuting = false;
+            unmuteWindow.stop();
+            session.keptMuted = sources.filter(node => node.audio?.muted).map(sourceKey).join("\n");
             muting = true;
             for (const node of sources)
-                holdMuted(node);
+                applyMuteState(node);
         }
         toggle.action = action;
         toggle.command = ["pkexec", helper, action];
@@ -104,25 +113,42 @@ Scope {
             privacy.muting = false;
             // The microphone comes back on, or did not go off: let go of the mute. The read that
             // follows confirms micOff.
-            if (action === "mic-on" && code === 0)
+            if (action === "mic-on" && code === 0 && privacy.micOff) {
                 privacy.micOff = false;
-            if ((action === "mic-on" && code === 0) || (action === "mic-off" && code !== 0))
-                privacy.releaseMute();
+                privacy.startUnmute(false);
+                restoreDuplexTimer.restart();
+            } else if (action === "mic-off" && code !== 0) {
+                privacy.startUnmute(false);
+            }
             privacy.readNow();
         }
     }
 
-    // Prints 1 or 0 for each of stateFiles.
+    // Prints 1 or 0 for each of stateFiles, then 1 if privacy-mic.service is active (or 0).
     Process {
         id: readState
         running: true
-        command: ["sh", "-c", 'for f in "$@"; do if [ -e "$f" ]; then echo 1; else echo 0; fi; done', "sh"].concat(privacy.stateFiles)
+        command: ["sh", "-c", 'for f in "$@"; do if [ -e "$f" ]; then echo 1; else echo 0; fi; done; if systemctl is-active --quiet privacy-mic.service; then echo 1; else echo 0; fi', "sh"].concat(privacy.stateFiles)
         stdout: StdioCollector {
             onStreamFinished: {
                 const found = text.trim().split("\n").map(line => line === "1");
+                const wasMicOff = privacy.micOff;
+                const serviceActive = found[7];
                 privacy.micOff = found[0];
                 privacy.cameraOff = found[1];
-                privacy.helperInstalled = found[2] && found[3];
+                privacy.helperInstalled = found[2] && found[3] && found[4] && found[5] && found[6];
+                if (privacy.micOff && !serviceActive && !privacy.switching)
+                    privacy.micError = "Mic guard inactive";
+                else if (privacy.micError === "Mic guard inactive")
+                    privacy.micError = "";
+                if (!session.started) {
+                    session.started = true;
+                    if (!privacy.micOff)
+                        privacy.startUnmute(true);
+                } else if (wasMicOff && !privacy.micOff) {
+                    privacy.startUnmute(false);
+                    restoreDuplexTimer.restart();
+                }
                 if (privacy.pending)
                     privacy.runPending();
             }
@@ -143,55 +169,133 @@ Scope {
 
     // ---- Microphone mute ----
 
-    readonly property var sources: Pipewire.nodes.values.filter(node => !node.isStream && node.type === PwNodeType.AudioSource)
+    PersistentProperties {
+        id: session
+        reloadableId: "privacySession"
+        property bool started: false
+        // Newline-separated base names of sources already muted before mic-off (primitive string survives reload).
+        property string keptMuted: ""
+    }
+
+    readonly property var sources: Pipewire.nodes.values.filter(node =>
+        !node.isStream && (node.type === PwNodeType.AudioSource || node.type === PwNodeType.AudioDuplex))
     // Held while the switch is off or going off.
     property bool muting: false
     readonly property bool holdMute: (micOff || muting) && !preview
-    // Sources that were already muted when the switch went off stay muted when it comes back on.
-    property var keptMuted: []
+    // Held briefly after startup or mic-on so sources arriving after PipeWire re-probes unmute too.
+    property bool unmuting: false
 
     PwObjectTracker { objects: privacy.sources }
 
-    function holdMuted(node) {
-        if (holdMute && node.ready && node.audio && !node.audio.muted)
-            node.audio.muted = true;
+    function sourceKey(node) {
+        return (node?.name || "").replace(/\.\d+$/, "");
     }
 
-    function releaseMute() {
-        for (const node of sources) {
-            if (node.ready && node.audio && !keptMuted.includes(node.name))
+    Timer {
+        id: unmuteWindow
+        interval: 3500
+        onTriggered: {
+            privacy.unmuting = false;
+            session.keptMuted = "";
+        }
+    }
+
+    function startUnmute(clearKept) {
+        if (preview)
+            return;
+        if (clearKept)
+            session.keptMuted = "";
+        unmuting = true;
+        unmuteWindow.restart();
+        for (const node of sources)
+            applyMuteState(node);
+    }
+
+    function applyMuteState(node) {
+        if (!node?.ready || !node.audio || preview)
+            return;
+        if (holdMute) {
+            if (!node.audio.muted)
+                node.audio.muted = true;
+        } else if (unmuting && !(session.keptMuted && session.keptMuted.split("\n").includes(sourceKey(node)))) {
+            if (node.audio.muted)
                 node.audio.muted = false;
         }
-        keptMuted = [];
     }
 
-    // Each source re-mutes itself if anything unmutes it, and a new source is muted on arrival.
-    // Setting it muted changes nothing more once it is, so a source that fails to open cannot
-    // make this spin. The mute is applied after the change settles, not inside it, since it
-    // feeds back into `state`.
+    // Each source re-mutes itself if anything unmutes it while off, and unmutes on arrival during
+    // startup or right after mic-on. Applied after the change settles so it does not feed back into
+    // `state`.
     Instantiator {
         model: privacy.sources
         delegate: QtObject {
             id: source
             required property PwNode modelData
-            readonly property string state: [privacy.holdMute, modelData.ready, modelData.audio?.muted].join()
-            onStateChanged: Qt.callLater(() => { if (source.modelData) privacy.holdMuted(source.modelData); })
-            Component.onCompleted: privacy.holdMuted(modelData)
+            readonly property string state: [privacy.holdMute, privacy.unmuting, modelData.ready, modelData.audio?.muted].join()
+            onStateChanged: Qt.callLater(() => { if (source.modelData) privacy.applyMuteState(source.modelData); })
+            Component.onCompleted: privacy.applyMuteState(modelData)
         }
     }
+
+    // If an ALSA card fell back to an output-only profile while capture nodes were removed,
+    // upgrade it back to its duplex (+input) profile once mic-on restores them.
+    Timer {
+        id: restoreDuplexTimer
+        interval: 500
+        onTriggered: if (!privacy.micOff && !privacy.preview && !restoreDuplex.running) restoreDuplex.running = true
+    }
+
+    Process {
+        id: restoreDuplex
+        command: ["pactl", "-f", "json", "list", "cards"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                if (privacy.micOff)
+                    return;
+                let list = [];
+                try {
+                    list = JSON.parse(text);
+                } catch (error) {
+                    console.warn("privacy: restoreDuplex:", error);
+                    return;
+                }
+                const pairs = [];
+                for (const card of list) {
+                    const profiles = card.profiles || {};
+                    const active = card.active_profile || "";
+                    if (!card.name?.startsWith("alsa_card.") || !active)
+                        continue;
+                    if (!((profiles[active]?.sinks ?? 0) > 0 && (profiles[active]?.sources ?? 0) === 0))
+                        continue;
+                    const prefix = active + "+input:";
+                    const duplex = Object.keys(profiles)
+                        .filter(name => name.startsWith(prefix) && profiles[name].available && profiles[name].sources > 0)
+                        .sort((a, b) => profiles[b].priority - profiles[a].priority);
+                    if (duplex.length > 0)
+                        pairs.push(card.name, duplex[0]);
+                }
+                if (pairs.length > 0) {
+                    applyDuplex.command = ["sh", "-c", 'while [ "$#" -ge 2 ]; do pactl set-card-profile "$1" "$2"; shift 2; done', "sh"].concat(pairs);
+                    applyDuplex.running = true;
+                }
+            }
+        }
+    }
+
+    Process { id: applyDuplex }
 
     // ---- Bluetooth headsets ----
 
     // A headset profile is what gives a Bluetooth card a source; while the mic is off each such
     // card goes to its best available profile with outputs and no inputs, usually A2DP.
-    readonly property string headsetSources: sources.filter(node => node.name.startsWith("bluez_input."))
+    readonly property string headsetSources: sources.filter(node => /^bluez_input[._]/.test(node.name))
         .map(node => node.name).sort().join()
-    onHeadsetSourcesChanged: leaveHeadsetProfiles()
+    onHeadsetSourcesChanged: if (headsetSources !== "") leaveHeadsetProfiles()
     onMicOffChanged: leaveHeadsetProfiles()
     property bool headsetsAgain: false
 
     function leaveHeadsetProfiles() {
-        if (!micOff || preview || headsetSources === "")
+        if (!micOff || preview)
             return;
         if (cards.running || setProfiles.running)
             headsetsAgain = true;
@@ -254,7 +358,7 @@ Scope {
         for pid in $(fuser "$@" 2>/dev/null); do
             pid=${pid%%[!0-9]*}
             p=$pid
-            while [ "$p" -gt 1 ] && tr "\\0" " " < /proc/$p/cmdline 2>/dev/null | grep -q -- " --type="; do
+            while [ "${p:-0}" -gt 1 ] && tr "\\0" " " < /proc/$p/cmdline 2>/dev/null | grep -q -- " --type="; do
                 p=$(ps -o ppid= -p "$p" | tr -d " ")
             done
             app=$(tr "\\0" "\\n" < /proc/$p/cmdline 2>/dev/null | grep -m1 "app\\.asar$" || true)
@@ -270,7 +374,7 @@ Scope {
     function rescan() { scanDebounce.restart(); }
 
     // An app enumerating cameras opens and closes them at once: wait for things to settle.
-    Timer { id: scanDebounce; interval: 250; onTriggered: scan.running = true }
+    Timer { id: scanDebounce; interval: 250; onTriggered: scan.running ? restart() : (scan.running = true) }
 
     Process {
         id: scan

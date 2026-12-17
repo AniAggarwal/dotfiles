@@ -4,6 +4,8 @@
 [Unit]
 Description=Microphone kill switch
 ConditionPathExists=/etc/udev/rules.d/71-privacy-mic.rules
+After=alsa-restore.service alsa-state.service
+Before=systemd-user-sessions.service bluetooth.service
 
 [Service]
 Type=notify

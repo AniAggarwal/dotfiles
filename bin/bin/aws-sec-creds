@@ -1,0 +1,11 @@
+#!/usr/bin/bash
+# AWS CLI credential_process helper backed by KeePassXC (`sec`).
+# Usage in ~/.aws/config:
+#   credential_process = /home/ani/bin/aws-sec-creds <ACCESS_KEY_ID_VAR> <SECRET_ACCESS_KEY_VAR>
+set -euo pipefail
+(( $# == 2 )) || { echo "usage: aws-sec-creds <ID_VAR> <SECRET_VAR>" >&2; exit 64; }
+
+id="$(/home/ani/bin/sec get "$1")"
+secret="$(/home/ani/bin/sec get "$2")"
+exec jq -cn --arg id "$id" --arg secret "$secret" \
+    '{Version: 1, AccessKeyId: $id, SecretAccessKey: $secret}'

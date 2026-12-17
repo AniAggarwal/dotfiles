@@ -28,7 +28,7 @@ WORK="Profile 4"   # work
 PERSONAL="Default" # "General"
 
 MODE="${LINK_ROUTER_MODE:-app}"
-LOG="${XDG_STATE_HOME:-$HOME/.local/state}/link-router.log"
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/link-router/link-router.log"
 DRY=0
 
 # --- dispatch primitives ----------------------------------------------------
@@ -42,7 +42,7 @@ DEVIN=jeanpambhekpchfnadhifbfdfhfjonag
 CHATGPT=cadlkienfkclaiaibeoongdcgmdikeeg
 GEMINI=gdfaincndogidkdcdkhapmbffkckdkhn
 CALENDAR=kjbdgfilnfhdoflbpgamdcdgpehopbep
-DISCORD=magkoliahgffibhgfkmoealggombgknl
+DISCORD=magkoliahgffibhgfkmoealggombgknl # gitleaks:allow (Brave PWA app-id)
 MESSAGES=hpfldicfbfomlpcikngkocigghgafkph
 
 # app <profile> <app-id> <url> — open the *installed* PWA at a deep link.
@@ -70,23 +70,30 @@ app() {
 pwa() {
   local profile=$1 url=$2
   if [[ $MODE == capture ]]; then
-    run "$BRAVE" --profile-directory="$profile" "$url"
+    run "$BRAVE" --profile-directory="$profile" -- "$url"
   else
     run "$BRAVE" --profile-directory="$profile" --app="$url"
   fi
 }
 
 # tab <profile> <url> — plain browser tab in a specific profile.
-tab() { run "$BRAVE" --profile-directory="$1" "$2"; }
+tab() { run "$BRAVE" --profile-directory="$1" -- "$2"; }
 
 # native <program> <args...> — hand off to a non-browser desktop app.
 native() { run "$@"; }
 
 # fallback <url> — last resort: whatever profile Brave used last.
-fallback() { run "$BRAVE" "$1"; }
+fallback() { run "$BRAVE" -- "$1"; }
 
 run() {
-  log "-> $*"
+  local arg safe=()
+  for arg in "$@"; do
+    case $arg in
+      http://*|https://*|--*=http://*|--*=https://*) safe+=("${arg%%[\?#]*}") ;;
+      *) safe+=("$arg") ;;
+    esac
+  done
+  log "-> ${safe[*]}"
   if (( DRY )); then
     printf '%q ' "$@"; printf '\n'
     return 0
@@ -95,21 +102,37 @@ run() {
 }
 
 log() {
-  mkdir -p "$(dirname "$LOG")"
-  printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"
-  # keep the log from growing without bound
-  if [[ $(stat -c%s "$LOG" 2>/dev/null || echo 0) -gt 262144 ]]; then
-    tail -n 500 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
-  fi
+  (
+    umask 077
+    mkdir -p -m 700 "$(dirname "$LOG")"
+    printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"
+    # keep the log from growing without bound
+    if [[ $(stat -c%s "$LOG" 2>/dev/null || echo 0) -gt 262144 ]]; then
+      tail -n 500 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+    fi
+  )
 }
 
 # --- routing table ----------------------------------------------------------
 # Matched on the URL's hostname (leading "www." stripped). Add a line per app.
 
 route() {
-  local url=$1 host
-  host=$(printf '%s' "$url" | sed -E 's#^[a-zA-Z0-9+.-]+://##; s#/.*##; s#.*@##; s#:.*##; s#^www\.##')
-  log "url=$url host=$host mode=$MODE"
+  local url=$1 authority host
+  if [[ ! $url =~ ^https?:// ]]; then
+    log "ignored non-http(s) argument"
+    return 0
+  fi
+  if [[ $url =~ ^https?://[^/?#]*\\ ]]; then
+    fallback "$url"
+    return 0
+  fi
+  authority=${url#*://}
+  authority=${authority%%[/?#\\]*}
+  host=${authority#*@}
+  host=${host%%:*}
+  host=${host,,}
+  host=${host#www.}
+  log "url=${url%%[\?#]*} host=$host mode=$MODE"
 
   case $host in
     # --- work tools ---
@@ -160,6 +183,10 @@ if (( ${#urls[@]} == 0 )); then
 fi
 
 for url in "${urls[@]}"; do
+  if [[ ! $url =~ ^https?:// ]]; then
+    log "ignored non-http(s) argument"
+    continue
+  fi
   # Never let a routing bug swallow the click: fall back to plain Brave.
   route "$url" || fallback "$url"
 done

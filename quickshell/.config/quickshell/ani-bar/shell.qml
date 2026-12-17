@@ -138,8 +138,8 @@ ShellRoot {
         }
     }
 
-    // Keep Awake is a flag file that hypridle's steps check (hypr/scripts/idle-step.sh): the
-    // screen still locks, but never dims, turns off or suspends. The toggle survives a config
+    // Keep Awake is a flag file that hypridle's timeout actions check (hypr/scripts/idle-step.sh).
+    // It skips idle dimming, locking, screen blanking and suspend. The toggle survives a config
     // reload but starts off in a new bar, and the flag is written once it is settled, since a
     // crashed bar may have left one behind.
     PersistentProperties {

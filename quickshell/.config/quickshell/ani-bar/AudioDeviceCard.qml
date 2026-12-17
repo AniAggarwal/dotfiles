@@ -9,6 +9,8 @@ Card {
     required property BarPopup panel
     required property PwNode device
     required property list<PwNode> devices
+    property var profiles: []
+    signal profileSelected(string card, string profile)
 
     theme: card.panel.theme
     Layout.fillWidth: true
@@ -26,12 +28,14 @@ Card {
             label: card.input ? "Input" : "Output"
             device: card.device
             devices: card.devices
+            profiles: card.profiles
             onDeviceSelected: target => {
                 if (card.input)
                     Pipewire.preferredDefaultAudioSource = target;
                 else
                     Pipewire.preferredDefaultAudioSink = target;
             }
+            onProfileSelected: (targetCard, targetProfile) => card.profileSelected(targetCard, targetProfile)
         }
         AudioVolumeRow {
             theme: card.panel.theme

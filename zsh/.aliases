@@ -76,6 +76,7 @@ alias kpy="kitty +kitten clipboard"
 
 
 alias nvitop='uvx nvitop'
+alias wget='wget --hsts-file="${XDG_DATA_HOME:-$HOME/.local/share}/wget-hsts"'
 
 # Machine-specific aliases (hosts, usernames), not in this repo.
 [ -f ~/.aliases.local ] && source ~/.aliases.local

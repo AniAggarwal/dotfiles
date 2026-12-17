@@ -1,9 +1,10 @@
 #!/bin/sh
 # Root-owned kill switches for the microphone and the built-in webcam (polkit actions
 # org.ani.privacy-switch.<camera|mic>-<off|on>).
-#   privacy-switch camera-off   keep the webcam's USB device deauthorized, now and from boot:
-#                               its /dev/video nodes go away and nothing can open it
-#   privacy-switch camera-on    authorize it again
+#   privacy-switch camera-off   keep the built-in webcam USB device and all USB video interfaces
+#                               (bInterfaceClass=="0e") deauthorized, now and from boot:
+#                               their /dev/video nodes go away and nothing can open them
+#   privacy-switch camera-on    authorize them again
 #   privacy-switch mic-off      remove every capture PCM node (/dev/snd/pcmC*D*c), now and for every
 #                               sound card that appears later, and start privacy-mic.service, which
 #                               cuts off capture that is already open; playback is untouched
@@ -26,6 +27,8 @@ umask 022
 
 rules=/etc/udev/rules.d
 camera_rule=$rules/90-privacy-camera.rules
+# Runs after 70-uaccess.rules and before 73-seat-late.rules so non-UVC V4L2/PTP nodes lose uaccess.
+camera_uaccess_rule=$rules/71-privacy-camera-uaccess.rules
 # After 70-uaccess.rules tags sound devices and before 73-seat-late.rules grants the ACL.
 mic_rule=$rules/71-privacy-mic.rules
 mic_service=privacy-mic.service
@@ -45,7 +48,8 @@ install_rule() {
     mv -f "$tmp" "$1"
 }
 
-# camera <0|1>: write `authorized` on the built-in webcam; prints how many matched.
+# camera <0|1>: write `authorized` on the built-in webcam device and every USB video interface
+# (bInterfaceClass=="0e"); prints how many matched.
 camera() {
     found=0
     for dev in /sys/bus/usb/devices/*; do
@@ -60,6 +64,46 @@ camera() {
         printf '%s\n' "$1" > "$dev/authorized"
         found=$((found + 1))
     done
+    if [ "$1" = 0 ]; then
+        for intf in /sys/bus/usb/devices/*:*; do
+            [ -r "$intf/bInterfaceClass" ] && [ -w "$intf/authorized" ] || continue
+            read -r cls < "$intf/bInterfaceClass"
+            [ "$cls" = 0e ] || [ "$cls" = 06 ] || continue
+            printf '0\n' > "$intf/authorized"
+            found=$((found + 1))
+        done
+    else
+        # Authorize UVC streaming interfaces before control interfaces so uvcvideo can claim them.
+        for pass in stream ctrl; do
+            for intf in /sys/bus/usb/devices/*:*; do
+                [ -r "$intf/bInterfaceClass" ] && [ -r "$intf/bInterfaceSubClass" ] && [ -w "$intf/authorized" ] || continue
+                read -r cls < "$intf/bInterfaceClass"
+                [ "$cls" = 0e ] || continue
+                read -r sub < "$intf/bInterfaceSubClass"
+                if [ "$pass" = stream ]; then
+                    [ "$sub" = 01 ] && continue
+                else
+                    [ "$sub" = 01 ] || continue
+                fi
+                read -r cur < "$intf/authorized"
+                if [ "$cur" = 0 ]; then
+                    printf '1\n' > "$intf/authorized"
+                fi
+                [ "$pass" = ctrl ] && found=$((found + 1))
+            done
+        done
+        # Re-authorize any USB still-image/PTP (class 06) interfaces.
+        for intf in /sys/bus/usb/devices/*:*; do
+            [ -r "$intf/bInterfaceClass" ] && [ -w "$intf/authorized" ] || continue
+            read -r cls < "$intf/bInterfaceClass"
+            [ "$cls" = 06 ] || continue
+            read -r cur < "$intf/authorized"
+            if [ "$cur" = 0 ]; then
+                printf '1\n' > "$intf/authorized"
+            fi
+            found=$((found + 1))
+        done
+    fi
     echo "$found"
 }
 
@@ -73,18 +117,26 @@ retag_capture() {
 [ "$#" -eq 1 ] || exit 64
 case "$1" in
     camera-off)
-        install_rule "$camera_rule" "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"$vendor\", ATTR{idProduct}==\"$product\", ATTR{removable}==\"fixed\", ATTR{authorized}=\"0\"" camera-on
+        install_rule "$camera_uaccess_rule" 'SUBSYSTEM=="video4linux|media", MODE="0600", GROUP="root", TAG-="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_GPHOTO2}=="?*", TAG-="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:060101:*|*:0e*:*", TAG-="uaccess"' camera-on
+        install_rule "$camera_rule" "ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\", ATTR{idVendor}==\"$vendor\", ATTR{idProduct}==\"$product\", ATTR{removable}==\"fixed\", ATTR{authorized}=\"0\"
+ACTION==\"add\", SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_interface\", ATTR{bInterfaceClass}==\"0e|06\", ATTR{authorized}=\"0\"" camera-on
         udevadm control --reload
         camera 0 > /dev/null
+        udevadm trigger --settle --action=change --subsystem-match=video4linux --subsystem-match=media
         ;;
     camera-on)
-        rm -f "$camera_rule"
+        rm -f "$camera_rule" "$camera_uaccess_rule"
         udevadm control --reload
         [ "$(camera 1)" -gt 0 ] || exit 69
+        udevadm trigger --settle --action=change --subsystem-match=video4linux --subsystem-match=media
         ;;
     mic-off)
-        install_rule "$mic_rule" 'SUBSYSTEM=="sound", KERNEL=="pcmC[0-9]*D[0-9]*c", TAG-="uaccess", RUN+="/usr/bin/rm -f $devnode"' mic-on
+        install_rule "$mic_rule" 'SUBSYSTEM=="sound", KERNEL=="pcmC[0-9]*D[0-9]*c", TAG-="uaccess", RUN+="/usr/bin/rm -f $devnode"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_AV_PRODUCTION_CONTROLLER}=="1", TAG-="uaccess"' mic-on
         udevadm control --reload
+        udevadm trigger --settle --action=change --subsystem-match=usb --property-match=ID_AV_PRODUCTION_CONTROLLER=1
         for node in /dev/snd/pcmC*D*c; do
             if [ -c "$node" ]; then
                 rm -f "$node"
@@ -95,18 +147,23 @@ case "$1" in
         ;;
     mic-guard)
         [ -e "$mic_rule" ] || exit 0
-        [ -e "$bpf_pin" ] && exit 0
-        # Loaded beside its final name and renamed whole, so a pin found above is a complete guard.
-        rm -rf "$bpf_pin.new"
-        bpftool prog loadall "$bpf_object" "$bpf_pin.new" autoattach
-        mv "$bpf_pin.new" "$bpf_pin"
+        # Load beside the live pin before swapping so restarts reload cleanly with no gap.
+        rm -rf "${bpf_pin}_new"
+        bpftool prog loadall "$bpf_object" "${bpf_pin}_new" autoattach
+        rm -rf "$bpf_pin"
+        mv "${bpf_pin}_new" "$bpf_pin"
         ;;
     mic-on)
         # Gives the capture switches back their values from before mic-off.
         systemctl stop "$mic_service"
-        rm -rf "$bpf_pin" "$bpf_pin.new"
+        rm -rf "$bpf_pin" "${bpf_pin}_new"
         rm -f "$mic_rule"
         udevadm control --reload
+        for node in /dev/snd/pcmC*D*c; do
+            if [ -c "$node" ] && [ ! -e "/sys/class/sound/${node##*/}" ]; then
+                rm -f "$node"
+            fi
+        done
         for dev in /sys/class/sound/pcmC*D*c; do
             [ -r "$dev/dev" ] || continue
             node=/dev/snd/${dev##*/}
@@ -116,6 +173,7 @@ case "$1" in
             chown root:audio "$node"
         done
         retag_capture
+        udevadm trigger --settle --action=change --subsystem-match=usb --property-match=ID_AV_PRODUCTION_CONTROLLER=1
         ;;
     *) exit 64 ;;
 esac

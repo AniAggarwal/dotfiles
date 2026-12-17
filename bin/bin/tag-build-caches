@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Tag build-artifact directories under ~/dev with CACHEDIR.TAG so Déjà Dup (restic
+# --exclude-caches) skips them automatically without touching git-tracked sources.
+set -uo pipefail
+
+DEV_DIR="${1:-$HOME/dev}"
+[[ -d "$DEV_DIR" ]] || exit 0
+
+write_tag() {
+    local dir=$1
+    [[ -d "$dir" && ! -e "$dir/CACHEDIR.TAG" ]] || return 0
+    cat >"$dir/CACHEDIR.TAG" <<'EOF'
+Signature: 8a477f597d28d172789f06886806bc55
+# This file is a cache directory tag created by tag-build-caches.
+# For information about cache directory tags see https://bford.info/cachedir/
+EOF
+}
+
+tagged=0
+if command -v fd >/dev/null 2>&1; then
+    while IFS= read -r -d '' dir; do
+        if [[ ! -e "$dir/CACHEDIR.TAG" ]]; then
+            write_tag "$dir" && ((tagged++))
+        fi
+    done < <(fd --hidden --no-ignore --type d --prune --print0 \
+        '^(node_modules|\.next|\.nuxt|\.svelte-kit|\.turbo|\.parcel-cache|\.dart_tool|\.gradle)$' \
+        "$DEV_DIR" 2>/dev/null)
+fi
+
+# Tag makepkg src/ and pkg/ build trees only next to a PKGBUILD.
+if [[ -d "$DEV_DIR/custom-aur-packages" ]]; then
+    for pkgdir in "$DEV_DIR/custom-aur-packages"/*; do
+        [[ -f "$pkgdir/PKGBUILD" ]] || continue
+        for sub in src pkg; do
+            if [[ -d "$pkgdir/$sub" && ! -e "$pkgdir/$sub/CACHEDIR.TAG" ]]; then
+                write_tag "$pkgdir/$sub" && ((tagged++))
+            fi
+        done
+    done
+fi
+
+# Tag local project SDK/build trees that lack CACHEDIR.TAG.
+for extra in "$DEV_DIR/projects/Mindful/.sdk" "$DEV_DIR/projects/Mindful/build"; do
+    if [[ -d "$extra" && ! -e "$extra/CACHEDIR.TAG" ]]; then
+        write_tag "$extra" && ((tagged++))
+    fi
+done
+
+echo "tag-build-caches: tagged $tagged new build-artifact director(y/ies)"

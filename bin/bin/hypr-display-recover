@@ -24,6 +24,7 @@ done
 instances=$(timeout 5s hyprctl -j instances)
 pid=$(jq -er 'select(length == 1) | .[0].pid' <<<"$instances") || die 'Expected exactly one Hyprland instance.'
 instance=$(jq -er '.[0].instance' <<<"$instances")
+hypr() { timeout 5s hyprctl -i "$instance" "$@"; }
 session=$(sed -n 's|.*/session-\([^/]*\)\.scope.*|\1|p' "/proc/$pid/cgroup")
 [[ -n "$session" ]] || die 'Cannot identify the compositor login session.'
 [[ $(loginctl show-session "$session" -p User --value) == "$UID" ]] || die 'Hyprland belongs to another user.'
@@ -45,11 +46,18 @@ for path in /sys/class/graphics/fb[0-9]*; do
 done
 (( ${#framebuffers[@]} == 1 )) || die 'Expected an i915 console framebuffer.'
 IFS=, read -r console_width console_height < "${framebuffers[0]}/virtual_size"
-before=$(timeout 5s hyprctl -i "$instance" -j clients | jq 'length')
+before=$(hypr -j clients | jq 'length')
 
 # Build in a private directory: no installed binary or privileged helper needed.
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+restore_dpms=false
+cleanup() {
+    if $restore_dpms && [[ $(</sys/class/tty/tty0/active) == "tty$target_vt" ]]; then
+        hypr dispatch 'hl.dsp.dpms({ action = "on" })' >/dev/null || true
+    fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 read -ra drm_cflags <<<"$(pkg-config --cflags libdrm)"
 read -ra drm_libs <<<"$(pkg-config --libs libdrm)"
 cc -x c -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -O2 "${drm_cflags[@]}" -o "$work/release-console" - "${drm_libs[@]}" <<'C'
@@ -216,18 +224,39 @@ fi
 timeout 8s loginctl activate "$session" || die "Could not activate Hyprland; try Ctrl+Alt+F$target_vt."
 
 for (( attempt=0; attempt<10; attempt++ )); do
-    if monitors=$(timeout 5s hyprctl -i "$instance" -j monitors) &&
-        jq -e 'length > 0 and all(.[]; .width > 0 and .height > 0)' <<<"$monitors" >/dev/null &&
+    [[ $(</sys/class/tty/tty0/active) == "tty$target_vt" ]] && break
+    sleep 0.25
+done
+[[ $(</sys/class/tty/tty0/active) == "tty$target_vt" ]] || die "Hyprland did not take over tty$target_vt."
+
+# Reapply the lid-dependent panel configuration and force a repaint before checking modes.
+# A valid framebuffer can still show a blank lock screen until the outputs power-cycle.
+if [[ $(hypr eval 'if type(on_resume) == "function" then on_resume() end') != ok ]]; then
+    echo 'Could not refresh the lid-dependent monitor configuration.' >&2
+fi
+sleep 0.5
+restore_dpms=true
+off_result=$(hypr dispatch 'hl.dsp.dpms({ action = "off" })') || off_result=''
+sleep 0.7
+[[ $(hypr dispatch 'hl.dsp.dpms({ action = "on" })') == ok ]] || die 'Could not power the displays back on.'
+restore_dpms=false
+[[ "$off_result" == ok ]] || die 'Hyprland did not accept the display power cycle.'
+
+valid_modes='length > 0 and all(.[]; .width > 0 and .height > 0 and .dpmsStatus)'
+for (( attempt=0; attempt<10; attempt++ )); do
+    if monitors=$(hypr -j monitors) &&
+        jq -e "$valid_modes" <<<"$monitors" >/dev/null &&
         "$work/release-console" "${cards[0]}" "$console_vt" "$console_width" "$console_height" --verify "$work/console-fb" >"$work/scanout" 2>"$work/scanout-error"; then
         break
     fi
     sleep 0.5
 done
 kill -0 "$pid" || die 'The compositor exited; this script did not restart it.'
-after=$(timeout 5s hyprctl -i "$instance" -j clients | jq 'length')
+[[ $(</sys/class/tty/tty0/active) == "tty$target_vt" ]] || die 'The graphical VT is no longer active.'
+after=$(hypr -j clients | jq 'length')
 echo "Original Hyprland PID $pid; windows before/after: $before/$after."
-jq -e 'length > 0 and all(.[]; .width > 0 and .height > 0)' <<<"${monitors:-[]}" >/dev/null ||
-    die 'Outputs still lack valid modes; the session was left running.'
+jq -e "$valid_modes" <<<"${monitors:-[]}" >/dev/null ||
+    die 'Some outputs are still off or lack a valid mode; the session was left running.'
 if [[ ! -s "$work/scanout" || -s "$work/scanout-error" ]]; then
     cat "$work/scanout-error" >&2
     die 'Desktop scanout could not be verified; the session was left running.'

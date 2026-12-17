@@ -6,3 +6,4 @@ org\.ani\.privacy-switch\.policy
 mic-guard\.bpf\.c
 mic-lock\.c
 privacy-mic\.service
+no-coredump\.conf

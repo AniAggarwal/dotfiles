@@ -1,0 +1,15 @@
+[Unit]
+Description=Prune Déjà Dup restic snapshots with GFS retention (30d / 6m / 2y)
+Documentation=man:restic-forget(1)
+ConditionACPower=true
+
+[Service]
+Type=exec
+ExecStart=%h/bin/deja-dup-prune
+TimeoutStartSec=2h
+Nice=19
+IOSchedulingClass=idle
+SuccessExitStatus=75
+RestartForceExitStatus=75
+Restart=on-failure
+RestartSec=15min

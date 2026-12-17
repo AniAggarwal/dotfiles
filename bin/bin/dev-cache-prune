@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Biweekly developer cache prune and build-artifact backup tagger.
+set -uo pipefail
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/cache-prune"
+(
+    umask 077
+    mkdir -p -m 700 "$state_dir"
+)
+history="$state_dir/history.log"
+ts="$(date --iso-8601=seconds)"
+
+if [[ -x "$HOME/bin/tag-build-caches" ]]; then
+    "$HOME/bin/tag-build-caches" >/dev/null 2>&1 || true
+fi
+
+if command -v uv >/dev/null 2>&1; then
+    uv cache prune >/dev/null 2>&1 || true
+fi
+
+if command -v pnpm >/dev/null 2>&1; then
+    pnpm store prune >/dev/null 2>&1 || true
+fi
+
+if command -v npm >/dev/null 2>&1; then
+    npm cache verify >/dev/null 2>&1 || true
+fi
+
+if command -v cargo-sweep >/dev/null 2>&1; then
+    cargo_cache="${XDG_CACHE_HOME:-$HOME/.cache}/cargo-target"
+    sweep_dirs=()
+    [[ -d "$HOME/dev" ]] && sweep_dirs+=("$HOME/dev")
+    [[ -d "$cargo_cache" ]] && sweep_dirs+=("$cargo_cache")
+    if (( ${#sweep_dirs[@]} > 0 )); then
+        cargo sweep --time 14 --recursive "${sweep_dirs[@]}" >/dev/null 2>&1 || true
+    fi
+fi
+
+avail_gb=$(df -BG --output=avail "$HOME" | tail -n 1 | tr -dc '0-9')
+avail_gb=${avail_gb:-0}
+
+(
+    umask 077
+    printf '%s avail_gb=%sG\n' "$ts" "$avail_gb" >>"$history"
+)
+
+if (( avail_gb < 50 )) && [[ -x "$HOME/bin/agent-inbox" ]]; then
+    "$HOME/bin/agent-inbox" send --from disk-watch \
+        "Low disk space: ${avail_gb}G free on \$HOME" \
+        "Biweekly \`dev-cache-prune\` finished at $ts with **${avail_gb} GB** free on \`$HOME\`.
+
+Check \`~/security-audit/STORAGE-CLEANUP-2026-12-16.md\` for review-first cleanup items." >/dev/null 2>&1 || true
+fi

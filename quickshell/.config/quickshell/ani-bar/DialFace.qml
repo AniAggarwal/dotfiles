@@ -48,10 +48,12 @@ Item {
 
     readonly property var cpu: ({ x: 0, y: 0, r: 100 })
     readonly property var gpu: ({ x: 150, y: -92, r: 56 })
+    readonly property var gpuCodec: ({ x: 150, y: 2, r: 34 })
+    readonly property var gpuPower: ({ x: 150, y: 76, r: 34 })
     readonly property var mem: ({ x: -158, y: -92, r: 56 })
     readonly property var net: ({ x: -262, y: 22, w: 148, h: 76 })
     // Everything drawn, scrims included, so no fade is cut off at the window's edge.
-    readonly property var bounds: ({ left: -282, top: -156, right: 214, bottom: 112 })
+    readonly property var bounds: ({ left: -282, top: -156, right: 214, bottom: 118 })
     // Width over height of the whole cluster, for whoever sizes it.
     readonly property real aspect: (bounds.right - bounds.left) / (bounds.bottom - bounds.top)
     // Pixels per unit, and where the origin lands; the cluster hugs the bottom right corner.
@@ -197,6 +199,8 @@ Item {
         scrimRect(ctx, net.x - 10, net.y - 10, net.w + 20, net.h + 18, 16, strength * 0.9, color);
         scrimDisc(ctx, mem, mem.r * 1.12, strength * 0.9, color);
         scrimDisc(ctx, gpu, gpu.r * 1.12, strength * 0.9, color);
+        scrimDisc(ctx, gpuCodec, gpuCodec.r * 1.12, strength * 0.88, color);
+        scrimDisc(ctx, gpuPower, gpuPower.r * 1.12, strength * 0.88, color);
         scrimDisc(ctx, cpu, cpu.r * 1.1, strength, color);
     }
 
@@ -296,7 +300,12 @@ Item {
             ctx.strokeStyle = face.rgba(ink, 0.1);
             ctx.lineWidth = 0.7;
             face.hatch(ctx, face.gpu, face.sweepStart, end, face.local(face.gpu, 89), face.local(face.gpu, 97), 1.35);
-            for (const [g, rings] of [[face.gpu, [[78, 10]]], [face.mem, [[78, 10], [62, 4]]]]) {
+            for (const [g, rings] of [
+                [face.gpu, [[78, 10], [62, 4]]],
+                [face.gpuCodec, [[78, 10], [58, 5]]],
+                [face.gpuPower, [[78, 10]]],
+                [face.mem, [[78, 10], [62, 4]]]
+            ]) {
                 for (const [radius, width] of rings) {
                     ctx.strokeStyle = face.rgba(ink, 0.09);
                     ctx.lineWidth = face.local(g, width);
@@ -335,7 +344,7 @@ Item {
         id: readings
         anchors.fill: parent
 
-        readonly property int revision: face.system?.cpuHistory.revision ?? 0
+        readonly property int revision: (face.system?.cpuHistory.revision ?? 0) + (face.system?.gpuRevision ?? 0)
         property int painted: -1
         readonly property string look: face.look + (face.system?.gpuState ?? "")
 
@@ -427,7 +436,8 @@ Item {
                 recent += face.clamp(cpu.at(cpu.count - 1 - i)) / window;
             paintCraft(ctx, recent * 14 * Math.PI / 180);
 
-            // GPU: load, and its temperature outside it; asleep, only the empty tracks.
+            // GPU: load on the outer arc, VRAM on the inner one, and temperature outside; asleep,
+            // only the empty tracks.
             const start = face.sweepStart;
             const sweep = face.sweep;
             const g = face.gpu;
@@ -436,12 +446,42 @@ Item {
                 ctx.strokeStyle = system.gpuUtil >= limits.gpu[1] ? face.heat.toString() : signal;
                 ctx.lineWidth = face.local(g, 10);
                 face.arc(ctx, g, face.local(g, 78), start, start + sweep * Math.max(0.004, load));
+                if (system.gpuMemoryTotal > 0 && system.gpuMemoryUsed > 0.01) {
+                    ctx.strokeStyle = face.rgba(ink, 0.6);
+                    ctx.lineWidth = face.local(g, 4);
+                    face.arc(ctx, g, face.local(g, 62), start, start + sweep * face.clamp(system.gpuMemoryUsed / system.gpuMemoryTotal));
+                }
                 if (system.gpuTemperature > 0) {
                     const level = face.heatOf(system.gpuTemperature);
                     ctx.strokeStyle = heatColor(system.gpuTemperature, level);
                     ctx.lineWidth = 0.7;
                     face.hatch(ctx, g, start, start + sweep * level, face.local(g, 89), face.local(g, 97), 1.35);
                 }
+            }
+
+            // GPU encoder (outer) and decoder (inner).
+            const gc = face.gpuCodec;
+            if (system.gpuActive) {
+                if (system.gpuEncoder > 0) {
+                    ctx.strokeStyle = system.gpuEncoder >= limits.gpu[1] ? face.heat.toString() : signal;
+                    ctx.lineWidth = face.local(gc, 10);
+                    face.arc(ctx, gc, face.local(gc, 78), start, start + sweep * face.clamp(system.gpuEncoder / 100));
+                }
+                if (system.gpuDecoder > 0) {
+                    ctx.strokeStyle = face.rgba(ink, 0.6);
+                    ctx.lineWidth = face.local(gc, 5);
+                    face.arc(ctx, gc, face.local(gc, 58), start, start + sweep * face.clamp(system.gpuDecoder / 100));
+                }
+            }
+
+            // GPU power draw against the enforced limit.
+            const gp = face.gpuPower;
+            if (system.gpuActive && system.gpuPower >= 0) {
+                const ceiling = system.gpuPowerLimit > 0 ? system.gpuPowerLimit : 100;
+                const ratio = face.clamp(system.gpuPower / ceiling);
+                ctx.strokeStyle = ratio >= 0.92 ? face.heat.toString() : signal;
+                ctx.lineWidth = face.local(gp, 10);
+                face.arc(ctx, gp, face.local(gp, 78), start, start + sweep * Math.max(0.004, ratio));
             }
 
             // Memory: in use on the outer arc, swap on the inner one.
@@ -674,9 +714,11 @@ Item {
         property string cpuHeat: ""
         property bool cpuHot: false
         property string gpu: ""
+        property string gpuMemory: ""
         property string gpuHeat: ""
         property bool gpuHot: false
         property string gpuState: ""
+        property string gpuPower: ""
         property string memory: "–"
         property string swap: ""
         property string down: "–"
@@ -691,10 +733,14 @@ Item {
             cpu = s.cpu >= 0 ? Math.round(s.cpu) : "–";
             cpuHeat = s.cpuTemperature > 0 ? s.cpuTemperature + "°" : "";
             cpuHot = s.cpuTemperature >= critical;
-            gpuState = s.gpuActive ? "" : s.gpuState === "suspended" ? "asleep" : "off";
+            gpuState = s.gpuActive || s.gpuState === "suspended" ? "" : "off";
             gpu = s.gpuActive && s.gpuUtil >= 0 ? Math.round(s.gpuUtil) : s.gpuActive ? "–" : "";
+            gpuMemory = s.gpuActive && s.gpuMemoryTotal > 0 && s.gpuMemoryUsed >= 0
+                ? "vram " + s.gpuMemoryUsed.toFixed(1) + " G" : "";
             gpuHeat = s.gpuActive && s.gpuTemperature > 0 ? s.gpuTemperature + "°" : "";
             gpuHot = s.gpuActive && s.gpuTemperature >= critical;
+            gpuPower = s.gpuActive && s.gpuPower >= 0
+                ? (s.gpuPower >= 10 ? String(Math.round(s.gpuPower)) : s.gpuPower.toFixed(1)) : "";
             memory = s.memoryUsed >= 0 ? s.memoryUsed.toFixed(1) : "–";
             swap = s.swapTotal > 0 && s.swapUsed > 0.01 ? "swap " + s.swapUsed.toFixed(1) + " G" : "";
             down = BarStyle.rate(s.netDown);
@@ -793,10 +839,17 @@ Item {
     Heat { ux: face.cpu.x; uy: face.cpu.y + 85; size: 7.5; text: readout.cpuHeat; hot: readout.cpuHot }
 
     // GPU and memory: name, number, and a second line, in the middle of each gauge.
-    Name { ux: face.gpu.x; uy: face.gpu.y - 18; text: "GPU" }
-    Reading { ux: face.gpu.x; uy: face.gpu.y + 3; size: 16; value: readout.gpu; unit: "%"; visible: readout.gpu !== "" }
+    Name { ux: face.gpu.x; uy: readout.gpu !== "" || readout.gpuState !== "" ? face.gpu.y - 18 : face.gpu.y; text: "GPU" }
+    Reading { ux: face.gpu.x; uy: face.gpu.y + 2; size: 16; value: readout.gpu; unit: "%"; visible: readout.gpu !== "" }
     Label { ux: face.gpu.x; uy: face.gpu.y + 3; size: 8; opacity: 0.55; text: readout.gpuState; visible: text !== "" }
-    Heat { ux: face.gpu.x; uy: face.gpu.y + 21; size: 6.5; text: readout.gpuHeat; hot: readout.gpuHot }
+    Label { ux: face.gpu.x; uy: face.gpu.y + 20; size: 6.5; opacity: 0.6; text: readout.gpuMemory; visible: text !== "" }
+    Heat { ux: face.gpu.x; uy: face.gpu.y + 34; size: 6.5; text: readout.gpuHeat; hot: readout.gpuHot }
+
+    // GPU sub-dials: encoder/decoder (outer/inner arcs only) and power draw.
+    Name { ux: face.gpuCodec.x; uy: face.gpuCodec.y; size: 4.2; least: 6; text: "CODEC" }
+
+    Name { ux: face.gpuPower.x; uy: readout.gpuPower !== "" ? face.gpuPower.y - 12 : face.gpuPower.y; size: 4.2; least: 6; text: "PWR" }
+    Reading { ux: face.gpuPower.x; uy: face.gpuPower.y + 3; size: 10.5; value: readout.gpuPower; unit: "W"; visible: readout.gpuPower !== "" }
 
     Name { ux: face.mem.x; uy: face.mem.y - 18; text: "MEM" }
     Reading { ux: face.mem.x; uy: face.mem.y + 3; size: 16; value: readout.memory; unit: "G" }

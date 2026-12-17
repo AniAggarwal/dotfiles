@@ -34,11 +34,12 @@ notify() {
         -- "$2" "$3" 2>/dev/null || true
 }
 
-# Serialise against a manually started or overlapping run.
+# Serialise against a manually started or overlapping run (wait up to 1h so
+# weekly @full does not silently skip when daily @incremental catches up at boot).
 exec 9>"$lock"
-if ! flock -n 9; then
-    echo "Another arch-clamav-scan is already running; exiting."
-    exit 0
+if ! flock -w 3600 9; then
+    echo "Another arch-clamav-scan held the lock for >1h; failing visibly." >&2
+    exit 75
 fi
 
 work="$(mktemp -d)"
@@ -153,6 +154,17 @@ if (( infected > 0 )); then
         "$names
 
 Full report: $keep" >/dev/null
+    if [[ -x "$HOME/bin/agent-inbox" ]]; then
+        "$HOME/bin/agent-inbox" send --urgent --from clamav \
+            "ClamAV: $infected infected file(s) detected" \
+            "Detected during \`$mode\` scan at $finished:
+
+\`\`\`
+$names
+\`\`\`
+
+Full report: \`$keep\`" >/dev/null 2>&1 || true
+    fi
     echo "INFECTED: $infected. Report kept at $keep"
 elif (( status == 0 )); then
     notify_expire=8000

@@ -28,6 +28,8 @@ var osdDrop = 0.02;
 var popupMaxHeight = 620;
 // Room around a dropdown for the overshoot of its morph.
 var popupSlack = 18;
+// Extra hover margin around an open dropdown, as a fraction of its width and height.
+var popupHoverPad = 0.10;
 
 // Nested corners stay concentric: inner radius = outer radius - inset.
 var radius = { pill: barHeight / 2, chip: chipHeight / 2, control: 8, card: 10, popup: 16 };

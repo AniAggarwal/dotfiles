@@ -112,6 +112,7 @@ main() {
         USE_RFKILL=false
     fi
 
+    local bctl_output
     if [ "$ACTION" = "connect" ]; then
         # If requested, ensure any soft block is lifted first
         if [[ "$USE_RFKILL" == true ]]; then
@@ -124,8 +125,15 @@ main() {
         if ! systemctl is-active --quiet bluetooth.service; then
             [[ "$PRINT" == true ]] && printf "Bluetooth is off. Turning it on...\n"
             [[ "$NOTIFY" == true ]] && send_notification "Bluetooth" "Turning on Bluetooth..."
-            systemctl start bluetooth.service
+            systemctl start bluetooth.service || exit 1
             sleep 1
+        fi
+
+        # An unblocked controller can still be powered off in BlueZ.
+        if ! bctl_output=$(bluetoothctl power on 2>&1); then
+            [[ "$PRINT" == true ]] && printf "Failed to power on Bluetooth: %s\n" "$bctl_output" >&2
+            [[ "$NOTIFY" == true ]] && send_notification "Bluetooth" "Failed to power on Bluetooth: $bctl_output"
+            exit 1
         fi
     fi
 
@@ -144,7 +152,6 @@ main() {
     [[ "$PRINT" == true ]] && printf "%sing %s...\n" "${ACTION^}" "$DEVICE_NAME"
     [[ "$NOTIFY" == true ]] && send_notification "Bluetooth" "${ACTION^}ing $DEVICE_NAME..."
 
-    local bctl_output
     if ! bctl_output=$(bluetoothctl "$ACTION" "$MAC_ADDRESS" 2>&1); then
         [[ "$PRINT" == true ]] && printf "Error: %s\n" "$bctl_output"
         [[ "$NOTIFY" == true ]] && send_notification "Bluetooth" "Error: $bctl_output"
