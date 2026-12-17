@@ -56,7 +56,7 @@ sudo install -o root -g root -m755 "$b/wayland-guard" "$lib/wayland-guard"
 sudo install -o root -g root -m644 org.ani.pvpn.policy "$policy"
 
 if ! sudo test -r "$wg_conf"; then
-    echo "Warning: $wg_conf does not exist yet. Place your Proton WireGuard config there (chmod 600) before launching." >&2
+    echo "Warning: $wg_conf does not exist yet. Place your Proton Secure Core WireGuard config there (chmod 600; DNS defaults to Cloudflare Family 1.1.1.3/1.0.0.3) before launching." >&2
 fi
 
 echo "Installed $bin, $lib/wayland-guard, user $jail_user, and $policy."
