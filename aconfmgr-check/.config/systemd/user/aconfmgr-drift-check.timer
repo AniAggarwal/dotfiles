@@ -1,0 +1,10 @@
+[Unit]
+Description=Biweekly rootless aconfmgr drift and review-age check
+
+[Timer]
+OnCalendar=Sun *-*-01..07,15..21 11:00
+Persistent=true
+RandomizedDelaySec=30m
+
+[Install]
+WantedBy=timers.target

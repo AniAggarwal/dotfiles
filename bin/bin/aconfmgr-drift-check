@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Biweekly rootless aconfmgr drift & review-age check -> ani-bar agent-inbox.
+#   aconfmgr-drift-check                  check package/file/git drift & 30-day review age
+#   aconfmgr-drift-check --mark-reviewed  record that `aconfmgr check` was reviewed today
+set -euo pipefail
+
+aconf_dir="${ACONFMGR_CONFIG:-$HOME/.config/aconfmgr}"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/aconfmgr-check"
+inbox_dir="${AGENT_INBOX:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-inbox}"
+max_review_days=30
+
+(
+    umask 077
+    mkdir -p -m 700 "$state_dir"
+)
+
+stamp_file="$state_dir/last-reviewed"
+alert_hash_file="$state_dir/last-alert.sha256"
+log="$state_dir/last-check.log"
+history="$state_dir/history.log"
+
+if [[ "${1:-}" == "--mark-reviewed" ]]; then
+    date +%s >"$stamp_file"
+    rm -f "$alert_hash_file"
+    echo "Marked aconfmgr reviewed at $(date --iso-8601=seconds)."
+    exit 0
+fi
+[[ $# -eq 0 ]] || { echo "usage: $0 [--mark-reviewed]" >&2; exit 64; }
+
+[[ -d "$aconf_dir" ]] || exit 0
+
+ts="$(date --iso-8601=seconds)"
+now="$(date +%s)"
+
+shopt -s nullglob
+sh_files=("$aconf_dir"/*.sh)
+[[ ${#sh_files[@]} -gt 0 ]] || exit 0
+
+# 1. Explicit package drift (native & foreign/AUR) — requires no root.
+decl_native="$(awk '/^[[:space:]]*AddPackage[[:space:]]+/ && $2 != "--foreign" { print $2 }' "${sh_files[@]}" | sort -u)"
+decl_foreign="$(awk '/^[[:space:]]*AddPackage[[:space:]]+--foreign[[:space:]]+/ { print $3 }' "${sh_files[@]}" | sort -u)"
+inst_native="$(pacman -Qqen 2>/dev/null | sort -u)"
+inst_foreign="$(pacman -Qqem 2>/dev/null | sort -u)"
+
+untracked_native="$(comm -13 <(printf '%s\n' "$decl_native" | sed '/^$/d') <(printf '%s\n' "$inst_native" | sed '/^$/d'))"
+missing_native="$(comm -23 <(printf '%s\n' "$decl_native" | sed '/^$/d') <(printf '%s\n' "$inst_native" | sed '/^$/d'))"
+untracked_foreign="$(comm -13 <(printf '%s\n' "$decl_foreign" | sed '/^$/d') <(printf '%s\n' "$inst_foreign" | sed '/^$/d'))"
+missing_foreign="$(comm -23 <(printf '%s\n' "$decl_foreign" | sed '/^$/d') <(printf '%s\n' "$inst_foreign" | sed '/^$/d'))"
+
+# 2. World-readable CopyFile drift against ~/.config/aconfmgr/files/*.
+modified_files=()
+missing_files=()
+if [[ -d "$aconf_dir/files" ]]; then
+    while IFS= read -r -d '' f; do
+        rel="${f#"$aconf_dir/files"}"
+        parent="$(dirname "$rel")"
+        if [[ -r "$parent" && ! -e "$rel" && ! -L "$rel" ]]; then
+            missing_files+=("$rel")
+        elif [[ -f "$rel" && ! -L "$rel" && -r "$rel" ]]; then
+            if ! cmp -s "$f" "$rel"; then
+                modified_files+=("$rel")
+            fi
+        fi
+    done < <(find "$aconf_dir/files" -type f -print0 | sort -z)
+fi
+
+# 3. Uncommitted or unpushed git changes in ~/.config/aconfmgr.
+git_dirty=""
+git_unpushed=0
+last_git_ts=0
+if [[ -d "$aconf_dir/.git" ]]; then
+    git_dirty="$(git -C "$aconf_dir" status --porcelain 2>/dev/null || true)"
+    git_unpushed="$(git -C "$aconf_dir" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)"
+    last_git_ts="$(git -C "$aconf_dir" log -1 --format=%ct 2>/dev/null || echo 0)"
+fi
+
+# 4. Days since last commit or manual --mark-reviewed stamp.
+last_stamp_ts=0
+if [[ -f "$stamp_file" ]]; then
+    last_stamp_ts="$(awk 'NR==1 && /^[0-9]+$/ { print $1 }' "$stamp_file" 2>/dev/null || echo 0)"
+fi
+last_review_ts="$last_git_ts"
+if (( last_stamp_ts > last_review_ts )); then
+    last_review_ts="$last_stamp_ts"
+fi
+days_since_review=0
+if (( last_review_ts > 0 && now > last_review_ts )); then
+    days_since_review=$(( (now - last_review_ts) / 86400 ))
+fi
+
+issues=()
+report_sections=()
+
+add_list_section() {
+    local heading="$1" items="$2"
+    [[ -n "$items" ]] || return 0
+    local count
+    count="$(printf '%s\n' "$items" | wc -l)"
+    issues+=("$heading ($count)")
+    report_sections+=("### $heading ($count)"$'\n```text\n'"$items"$'\n```')
+}
+
+add_list_section "Installed native packages not in aconfmgr" "$untracked_native"
+add_list_section "Declared native packages not installed" "$missing_native"
+add_list_section "Installed AUR/foreign packages not in aconfmgr" "$untracked_foreign"
+add_list_section "Declared AUR/foreign packages not installed" "$missing_foreign"
+
+if [[ ${#modified_files[@]} -gt 0 ]]; then
+    add_list_section "Modified tracked files on system" "$(printf '%s\n' "${modified_files[@]}")"
+fi
+if [[ ${#missing_files[@]} -gt 0 ]]; then
+    add_list_section "Missing tracked files on system" "$(printf '%s\n' "${missing_files[@]}")"
+fi
+if [[ -n "$git_dirty" ]]; then
+    add_list_section "Uncommitted changes in ~/.config/aconfmgr" "$git_dirty"
+fi
+if (( git_unpushed > 0 )); then
+    issues+=("Unpushed commits in ~/.config/aconfmgr ($git_unpushed)")
+    report_sections+=("### Unpushed commits"$'\n'"\`~/.config/aconfmgr\` is ahead of upstream by **$git_unpushed** commit(s).")
+fi
+if (( days_since_review >= max_review_days )); then
+    issues+=("Periodic review due (${days_since_review}d since last review)")
+    report_sections+=("### Periodic review due"$'\n'"It has been **${days_since_review} days** since your last \`aconfmgr\` commit or review.")
+fi
+
+status="clean"
+[[ ${#issues[@]} -gt 0 ]] && status="drift(${#issues[@]})"
+
+body=""
+if [[ ${#report_sections[@]} -gt 0 ]]; then
+    for sec in "${report_sections[@]}"; do
+        body+="$sec"$'\n\n'
+    done
+    body+="### Next steps"$'\n'
+    body+="- Inspect full system state (including root-only \`/etc\` files): \`aconfmgr check\` or \`aconfmgr save\`"$'\n'
+    body+="- Commit & push changes in \`~/.config/aconfmgr\`, or if nothing changed run: \`aconfmgr-drift-check --mark-reviewed\`"
+fi
+
+(
+    umask 077
+    {
+        printf '=== %s ===\n' "$ts"
+        printf 'Status: %s (days_since_review=%d)\n' "$status" "$days_since_review"
+        [[ -n "$body" ]] && printf '\n%s\n' "$body"
+    } >"$log"
+    printf '%s status=%s days_since_review=%d\n' "$ts" "$status" "$days_since_review" >>"$history"
+)
+
+if [[ ${#issues[@]} -eq 0 ]]; then
+    rm -f "$alert_hash_file"
+    exit 0
+fi
+
+# Deduplicate notifications: don't re-send identical drift while an unread aconfmgr note exists.
+# Include a biweekly bucket when periodic review is overdue so a forgotten review re-notifies every 14d.
+review_bucket=$(( days_since_review / 14 ))
+fingerprint="$(printf '%s\nbucket=%d\n' "${report_sections[*]}" "$review_bucket" | sha256sum | awk '{print $1}')"
+prev_fp=""
+[[ -f "$alert_hash_file" ]] && prev_fp="$(cat "$alert_hash_file" 2>/dev/null || true)"
+
+has_unread_aconfmgr=false
+if [[ -d "$inbox_dir/new" ]]; then
+    if rg -q '^from: "aconfmgr"$' "$inbox_dir"/new/*.md 2>/dev/null; then
+        has_unread_aconfmgr=true
+    fi
+fi
+
+if [[ "$fingerprint" != "$prev_fp" || "$has_unread_aconfmgr" == false ]]; then
+    if [[ -x "$HOME/bin/agent-inbox" ]]; then
+        title="aconfmgr review: $(IFS=', '; echo "${issues[*]}")"
+        "$HOME/bin/agent-inbox" send --from aconfmgr "$title" "$body" >/dev/null 2>&1 || true
+        (
+            umask 077
+            printf '%s\n' "$fingerprint" >"$alert_hash_file"
+        )
+    fi
+fi

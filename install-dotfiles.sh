@@ -12,7 +12,7 @@ usage() {
 }
 
 install_all_no_sudo() {
-    stow -d "$dir" -t ~/ zsh kitty herdr nvim bat conky easyeffects ignores bin hyprland quickshell swaylock-effects spotify-launcher rofi brave wireplumber pypr clamav journal-notify tmpfiles applications ssh-askpass ssh-agent deja-dup arch-audit makepkg cache-prune xdg
+    stow -d "$dir" -t ~/ zsh kitty herdr nvim bat conky easyeffects ignores bin hyprland quickshell swaylock-effects spotify-launcher rofi brave wireplumber pypr clamav journal-notify tmpfiles applications ssh-askpass ssh-agent deja-dup arch-audit makepkg cache-prune xdg netwatch aconfmgr-check
     stow -d "$dir" -t ~/ agents
     # Scan every commit for secrets (the repo is public). Needs: sudo pacman -S gitleaks
     git -C "$dir" config core.hooksPath .githooks
@@ -25,6 +25,7 @@ install_all_sudo() {
     sudo sh "$dir/battery-optimizations/install.sh"
     "$dir/privacy/install.sh"
     "$dir/pvpn/install.sh"
+    "$dir/iwd/install.sh"
     sudo stow -d "$dir" -t /usr/share/grub/themes/ grub-theme
 }
 
@@ -35,7 +36,7 @@ do
     case $key in
         -a|--all)
             install_all_no_sudo
-            echo "Note: battery-optimizations, privacy, pvpn, and grub-theme require sudo, skipping installation."
+            echo "Note: battery-optimizations, privacy, pvpn, iwd, and grub-theme require sudo, skipping installation."
             ;;
 
         -s|--sudo)

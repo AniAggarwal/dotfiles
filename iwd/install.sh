@@ -4,9 +4,7 @@
 set -eu
 cd "$(dirname "$0")"
 
-if [ -f /etc/iwd/main.conf ] && [ ! -f /etc/iwd/main.conf.pre-dotfiles ]; then
-    sudo cp /etc/iwd/main.conf /etc/iwd/main.conf.pre-dotfiles
-fi
-sudo install -Dm644 main.conf /etc/iwd/main.conf
+sudo rm -f /etc/iwd/main.conf.pre-dotfiles
+sudo install -Dm644 -o root -g root main.conf /etc/iwd/main.conf
 sudo systemctl restart iwd
 echo "Installed /etc/iwd/main.conf and restarted iwd."

@@ -1,0 +1,8 @@
+[Unit]
+Description=Biweekly rootless aconfmgr drift and review-age check
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/aconfmgr-drift-check
+Nice=19
+IOSchedulingClass=idle
