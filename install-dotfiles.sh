@@ -14,9 +14,11 @@ usage() {
 install_all_no_sudo() {
     stow -d "$dir" -t ~/ zsh kitty herdr nvim bat conky easyeffects ignores bin hyprland quickshell swaylock-effects spotify-launcher rofi brave wireplumber pypr clamav journal-notify tmpfiles applications ssh-askpass ssh-agent deja-dup arch-audit makepkg cache-prune xdg netwatch aconfmgr-check
     stow -d "$dir" -t ~/ agents
-    # Stow only links the unit file; enable it so netwatch also runs on a fresh install.
+    # Stow only links the unit files; enable them so they also run on a fresh install.
     systemctl --user daemon-reload
-    systemctl --user enable --now netwatch.service
+    systemctl --user enable --now netwatch.service journal-notify.service \
+        aconfmgr-drift-check.timer arch-update-check.timer dev-cache-prune.timer deja-dup-prune.timer \
+        arch-clamav-scan-daily.timer arch-clamav-scan-weekly.timer
     # Scan every commit for secrets (the repo is public). Needs: sudo pacman -S gitleaks
     git -C "$dir" config core.hooksPath .githooks
     # Neovim's Python venv (pynvim + debugpy). Needs: uv
