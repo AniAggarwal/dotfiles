@@ -292,6 +292,20 @@ hl.animation({ leaf = "workspaces", enabled = true, speed = 2.3, bezier = "swipe
 -- Window rules
 -----------------
 
+-- mpv changes its Wayland app ID with the XPS HDR profile. Set both
+-- states explicitly because Hyprland 0.57.2 omits tonemap from resetProps.
+hl.window_rule({
+    name = "mpv-default-tonemap",
+    match = { class = "^mpv$" },
+    tonemap = "on",
+})
+
+hl.window_rule({
+    name = "mpv-xps-hdr",
+    match = { class = "^mpv-xps-hdr$" },
+    tonemap = "off",
+})
+
 -- Keep browser fullscreen video from opting into automatic HDR.
 hl.window_rule({
     name = "brave-no-auto-hdr",
