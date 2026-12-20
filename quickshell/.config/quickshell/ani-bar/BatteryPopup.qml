@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import Quickshell
 import Quickshell.Io
 import Quickshell.Services.UPower
 import "BarStyle.js" as BarStyle
@@ -22,13 +23,23 @@ BarPopup {
     property int limitEnd: 0
     property int cycles: -1
 
-    onVisibleChanged: if (visible && !limitReader.running) limitReader.running = true
+    property bool editable: false
+    property bool editing: false
+    readonly property bool busy: limitReader.running || limitWriter.running
+
+    onVisibleChanged: {
+        editing = false;
+        if (visible && !busy)
+            limitReader.running = true;
+    }
 
     Process {
         id: limitReader
         command: ["sh", "-c", "busctl get-property org.freedesktop.UPower \"$1\" org.freedesktop.UPower.Device "
             + "ChargeThresholdSupported ChargeThresholdEnabled ChargeStartThreshold ChargeEndThreshold; "
-            + "cat /sys/class/power_supply/*/cycle_count 2>/dev/null | head -n1", "sh", card.devicePath]
+            + "cat /sys/class/power_supply/*/cycle_count 2>/dev/null | head -n1; "
+            + "test -f /sys/class/power_supply/BAT0/charge_control_start_threshold && "
+            + "test -f /sys/class/power_supply/BAT0/charge_control_end_threshold && cat /sys/class/dmi/id/sys_vendor", "sh", card.devicePath]
         stdout: StdioCollector {
             onStreamFinished: {
                 const lines = text.trim().split("\n").map(line => line.trim().split(/\s+/).pop());
@@ -36,6 +47,9 @@ BarPopup {
                 card.limitEnabled = lines[1] === "true";
                 card.limitStart = Number(lines[2]) || 0;
                 card.limitEnd = Number(lines[3]) || 0;
+                card.editable = card.devicePath.endsWith("/battery_BAT0")
+                    && text.trim().endsWith("Dell Inc.") && card.limitStart >= 50
+                    && card.limitEnd <= 100 && card.limitStart + 5 <= card.limitEnd;
                 card.cycles = lines.length > 4 && Number.isFinite(Number(lines[4])) ? Number(lines[4]) : -1;
             }
         }
@@ -43,11 +57,17 @@ BarPopup {
 
     Process {
         id: limitWriter
-        onExited: limitReader.running = true
+        onExited: code => {
+            if (code !== 0 && code !== 126)
+                Quickshell.execDetached(["notify-send", "Charge limit", "Could not apply the charge limit. Check authorization and battery settings."]);
+            else if (code === 0 && command[0] === "pkexec")
+                Quickshell.execDetached(["notify-send", "Charge limit saved", command[3] + "–" + command[4] + "%"]);
+            limitReader.running = true;
+        }
     }
 
     function setLimit(enabled) {
-        if (limitWriter.running)
+        if (busy)
             return;
         limitWriter.command = ["busctl", "call", "org.freedesktop.UPower", devicePath, "org.freedesktop.UPower.Device",
             "EnableChargeThreshold", "b", enabled ? "true" : "false"];
@@ -127,7 +147,8 @@ BarPopup {
                 spacing: 0
                 PanelText { text: "Charge limit"; color: card.theme.foreground }
                 PanelText {
-                    text: card.limitStart + "–" + card.limitEnd + "%"
+                    text: limitWriter.running ? "Applying…" : card.editing ? "At least 5 points apart"
+                        : card.limitStart + "–" + card.limitEnd + "%"
                     color: card.theme.secondary
                     font.pixelSize: BarStyle.popupFontSize - 2
                 }
@@ -135,11 +156,54 @@ BarPopup {
             Item { Layout.fillWidth: true }
             PanelButton {
                 theme: card.theme
+                visible: card.editable && !card.editing
+                label: "Edit"
+                hint: "Edit charge limits"
+                enabled: !card.busy
+                onActivated: {
+                    range.start = card.limitStart;
+                    range.end = card.limitEnd;
+                    card.editing = true;
+                }
+            }
+            PanelButton {
+                theme: card.theme
                 label: card.limitEnabled ? "On" : "Off"
                 hint: "Charge limit"
                 selected: card.limitEnabled
-                interactive: !limitWriter.running
+                enabled: !card.busy && !card.editing
+                opacity: card.editing ? 0.5 : 1
                 onActivated: card.setLimit(!card.limitEnabled)
+            }
+        }
+
+        ChargeRange {
+            id: range
+            Layout.fillWidth: true
+            visible: card.editing
+            theme: card.theme
+        }
+        RowLayout {
+            visible: card.editing
+            Layout.fillWidth: true
+            Item { Layout.fillWidth: true }
+            PanelButton {
+                theme: card.theme
+                label: "Cancel"
+                onActivated: card.editing = false
+            }
+            PanelButton {
+                theme: card.theme
+                label: "Apply"
+                enabled: !card.busy && (range.start !== card.limitStart || range.end !== card.limitEnd)
+                selected: enabled
+                opacity: enabled ? 1 : 0.45
+                onActivated: {
+                    limitWriter.command = ["pkexec", "/usr/bin/bash", Quickshell.shellPath("charge-limit.sh"),
+                        String(range.start), String(range.end)];
+                    limitWriter.running = true;
+                    card.close();
+                }
             }
         }
     }
