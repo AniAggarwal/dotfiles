@@ -1,88 +1,84 @@
-#!/bin/env bash
+#!/usr/bin/env bash
 
-APPNAME="Battery Notifications"
-CATEGORY_PLUGGED="battery"
-CATEGORY_LEVEL="system"
-# Battery level thresholds (in percent)
-LOW_THRESHOLD=25
-VERY_LOW_THRESHOLD=10
-CRITICAL_THRESHOLD=5
+supply=/sys/class/power_supply
+previous_ac=""
+alert_level=0
 
-# Status names (as provided by your system via upower or ACPI)
-DISCHARGING="Discharging"
-CHARGING="Charging"
-PLUGGED="Not charging"
-FULL="Full"
-
-# Initialize previous plug status and percentage.
-prev_plug_status="unknown"
-prev_percentage=100
-
-# Track the last notified battery level category:
-# "none" (no alert sent), "low", "very_low", or "critical"
-last_notified_level="none"
-
-# Function to send notifications via dunst
 notify() {
-    urgency="$1"
-    title="$2"
-    message="$3"
-    category="$4"
-    dunstify -u "$urgency" -a "$APPNAME" -c "$category" "$title" "$message"
+    dunstify -u "$1" -a "Battery Notifications" -c "$2" "$3" "$4"
 }
 
-# Use UPower to monitor battery details in an event-driven fashion.
-upower --monitor-detail | while read -r line; do
+check_battery() {
+    local ac status percent level title urgency
+    local battery=$supply/BAT0
+    read -r ac < "$supply/AC/online" || return
+    [[ $ac == 0 || $ac == 1 ]] || return
+    read -r status < "$battery/status" || return
 
-    # Process state changes.
-    if [[ "$line" =~ "state:" ]]; then
-        # Extract the state value (e.g. "charging", "discharging", etc.)
-        current_state=$(echo "$line" | awk '{print $2}')
-        # Capitalize the first letter to match our defined status names.
-        current_state="$(echo "$current_state" | sed 's/^\(.\)/\U\1/')"
-
-        if [[ "$current_state" != "$prev_plug_status" ]]; then
-            if [[ "$current_state" == "$CHARGING" || "$current_state" == "$FULL" ]]; then
-                notify low "Battery Charging" "Battery is now charging." $CATEGORY_PLUGGED"
-                # Reset the last notification when state changes.
-                last_notified_level="none"
-            elif [[ "$current_state" == "$DISCHARGING" ]]; then
-                notify low "Battery Unplugged" "Battery is now discharging." $CATEGORY_PLUGGED"
-                last_notified_level="none"
-            fi
-            prev_plug_status="$current_state"
+    # A charge cap can leave the laptop plugged in without charging.
+    # Only announce cable changes, never the initial state or a mode change.
+    if [[ -n $previous_ac && $ac != "$previous_ac" ]]; then
+        if [[ $ac == 0 ]]; then
+            notify low battery "Battery Unplugged" "Running on battery."
+        elif [[ $status == Charging ]]; then
+            notify low battery "Battery Charging" "Battery is now charging."
+        else
+            notify low battery "Power Connected" "Running on external power."
         fi
     fi
+    previous_ac=$ac
 
-    # Process percentage updates.
-    if [[ "$line" =~ "percentage:" ]]; then
-        # Extract numeric percentage (removing the trailing % if present)
-        current_percentage=$(echo "$line" | awk '{print $2}' | tr -d '%')
-        
-        if [[ "$prev_plug_status" == "$DISCHARGING" ]]; then
-            # Determine the current alert category based on battery level.
-            current_category="none"
-            if (( current_percentage <= CRITICAL_THRESHOLD )); then
-                current_category="critical"
-            elif (( current_percentage <= VERY_LOW_THRESHOLD )); then
-                current_category="very_low"
-            elif (( current_percentage <= LOW_THRESHOLD )); then
-                current_category="low"
-            fi
-
-            # Only send a notification if we've crossed into a new category.
-            if [[ "$current_category" != "none" && "$current_category" != "$last_notified_level" ]]; then
-                if [[ "$current_category" == "critical" ]]; then
-                    notify critical "Critical Battery" "Battery level is ${current_percentage}%" "$CATEGORY_LEVEL"
-                elif [[ "$current_category" == "very_low" ]]; then
-                    notify critical "Very Low Battery" "Battery level is ${current_percentage}%" "$CATEGORY_LEVEL"
-                elif [[ "$current_category" == "low" ]]; then
-                    notify normal "Low Battery" "Battery level is ${current_percentage}%" "$CATEGORY_LEVEL"
-                fi
-                last_notified_level="$current_category"
-            fi
-        fi
-        
-        prev_percentage="$current_percentage"
+    # A weak adapter can be online while the battery still drains.
+    if [[ $ac == 1 && $status != Discharging ]]; then
+        alert_level=0
+        return
     fi
-done
+    [[ $status == Discharging && $(< "$battery/present") == 1 ]] || return
+    read -r percent < "$battery/capacity" || return
+    [[ $percent =~ ^([0-9]|[1-9][0-9]|100)$ ]] || return
+
+    # Confirm a zero after the hardware has had a chance to settle.
+    if [[ $percent == 0 ]]; then
+        sleep 1
+        [[ $(< "$battery/capacity") == 0 && $(< "$battery/present") == 1 &&
+           $(< "$battery/status") == Discharging && $(< "$supply/AC/online") == "$ac" ]] || return
+    fi
+
+    if (( percent <= 5 )); then
+        level=3 title="Critical Battery" urgency=critical
+    elif (( percent <= 10 )); then
+        level=2 title="Very Low Battery" urgency=critical
+    elif (( percent <= 25 )); then
+        level=1 title="Low Battery" urgency=normal
+    else
+        return
+    fi
+
+    # A fluctuating percentage must not repeat or downgrade a warning.
+    if (( level > alert_level )); then
+        notify "$urgency" system "$title" "Battery level is $percent%" && alert_level=$level
+    fi
+}
+
+# Use kernel events only as wakeups. Read a fresh snapshot on startup and
+# once per minute in case the firmware omits a capacity change event.
+watch_battery() {
+    local event
+    check_battery
+    while true; do
+        if read -r -t 60 event; then
+            [[ $event == *"/power_supply/BAT0 "* ||
+               $event == *"/power_supply/AC "* ]] || continue
+        elif (( $? <= 128 )); then
+            return
+        fi
+        check_battery
+    done
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    while true; do
+        watch_battery < <(udevadm monitor --kernel --subsystem-match=power_supply)
+        sleep 5
+    done
+fi
