@@ -12,8 +12,12 @@ usage() {
 }
 
 install_all_no_sudo() {
-    stow -d "$dir" -t ~/ zsh kitty herdr nvim bat conky easyeffects ignores bin hyprland quickshell swaylock-effects spotify-launcher rofi brave wireplumber pypr clamav journal-notify tmpfiles applications ssh-askpass ssh-agent deja-dup arch-audit makepkg cache-prune xdg netwatch aconfmgr-check
+    stow -d "$dir" -t ~/ zsh kitty herdr nvim bat conky easyeffects ignores bin hyprland quickshell swaylock-effects spotify-launcher rofi brave wireplumber pypr clamav journal-notify tmpfiles applications ssh-askpass ssh-agent deja-dup arch-audit makepkg cache-prune xdg netwatch aconfmgr-check themes
     stow -d "$dir" -t ~/ agents
+    # Wallpaper palette for GTK and KDE apps. Needs: Graphite-Dark in ~/.local/share/themes, sudo pacman -S qt6ct
+    "$dir/themes/.config/themes/dune/build-gtk-theme.sh"
+    mkdir -p ~/.local/share/color-schemes
+    ln -sfn ~/.config/themes/current/colors-kde.colors ~/.local/share/color-schemes/Dune.colors
     # Stow only links the unit files; enable them so they also run on a fresh install.
     systemctl --user daemon-reload
     systemctl --user enable --now netwatch.service journal-notify.service \

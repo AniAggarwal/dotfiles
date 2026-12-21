@@ -43,3 +43,7 @@ output_path = "~/.cache/dune-theme/build/colors-gtk.css"
 [templates.qt5ct]
 input_path = "~/.config/themes/dune/templates/colors-qt5ct.conf"
 output_path = "~/.cache/dune-theme/build/colors-qt5ct.conf"
+
+[templates.kde]
+input_path = "~/.config/themes/dune/templates/colors-kde.colors"
+output_path = "~/.cache/dune-theme/build/colors-kde.colors"

@@ -1,4 +1,4 @@
-/* Managed by dotfiles (themes stow package). The Graphite-Dark GTK3 widget
- * theme is loaded via gsettings gtk-theme; this file only layers the dune
- * dynamic named-colors on top. */
+/* Managed by dotfiles (themes stow package). The Graphite-Dune GTK3 widget
+ * theme (built by themes/dune/build-gtk-theme.sh) is loaded via gsettings
+ * gtk-theme; this file supplies the dune named colors it reads. */
 @import url("file:///home/ani/.config/themes/current/colors-gtk.css");
