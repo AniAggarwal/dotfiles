@@ -1,0 +1,186 @@
+--- a/src/states.rs
++++ b/src/states.rs
+@@ -36,6 +36,7 @@
+     /// Token that can be used to cancel all clipboard write tasks for this connection
+     pub(crate) cancel_write_tasks_token: CancellationToken,
+     pub(crate) data_control_manager: DataControl::DataControlManager,
++    pub(crate) retained: HashMap<u32, crate::wayland::ClipboardData>,
+     pub(crate) seats: HashMap<u32, Seat<DataControl>>,
+     /// Should basically never happen, but tracks whether the data control manager global
+     /// was removed during event dispatch
+--- a/src/wayland.rs
++++ b/src/wayland.rs
+@@ -225,6 +225,7 @@
+         task_tracker,
+         cancel_write_tasks_token: shutdown_token.child_token(),
+         data_control_manager,
++        retained: HashMap::new(),
+         seats: HashMap::with_capacity(4),
+         removed_data_control_manager: false,
+     };
+@@ -317,6 +318,7 @@
+ 
+                             if mime_types_with_data.selection_offers.is_empty() {
+                                 set_clipboard(
++                                    &mut state.retained,
+                                     connection,
+                                     state.data_control_manager,
+                                     mime_types_with_data.seat_name,
+@@ -371,6 +373,24 @@
+                         continue;
+                     };
+ 
++                    if matches!(selection_type, SelectionType::Regular)
++                        && matches!(selection_state, SeatSelectionState::GotClear)
++                    {
++                        selection_state.reset(connection);
++                        if let Some(data) = state.retained.get(&seat_name) {
++                            publish(
++                                connection,
++                                state.data_control_manager,
++                                seat_name,
++                                data_control_device,
++                                selection_sources,
++                                selection_type,
++                                data.clone(),
++                            );
++                        }
++                        continue;
++                    }
++
+                     let SeatSelectionState::GotData {
+                         ordered_mime_types,
+                         data,
+@@ -383,6 +403,7 @@
+                     let owned_data = std::mem::take(data);
+ 
+                     set_clipboard(
++                        &mut state.retained,
+                         connection,
+                         state.data_control_manager,
+                         seat_name,
+@@ -437,6 +458,7 @@
+             // Ignore all other globals that are advertised, like WlOutput
+         }
+         wl_registry::Event::GlobalRemove(name) => {
++            state.retained.remove(name);
+             if let Some(seat) = state.seats.remove(name) {
+                 seat.destroy(connection);
+                 log::trace!(target: &log_seat_target(*name), "Removed seat");
+@@ -523,6 +545,7 @@
+ 
+                 if let Some(offer) = maybe_offer {
+                     if should_ignore_offer(event_context.state.settings, seat_name, SelectionType::Regular, &offer) {
++                        event_context.state.retained.remove(&seat_name);
+                         regular_selection.got_ignored_event(event_context.conn);
+                         offer.data_control_offer.destroy(event_context.conn);
+                         return;
+@@ -601,6 +624,7 @@
+             }
+         }
+         Some(DataControlDeviceEvent::Finished) => {
++            event_context.state.retained.remove(&seat_name);
+             if let Some(seat) = event_context.state.seats.remove(&seat_name) {
+                 seat.destroy(event_context.conn);
+                 log::trace!(
+@@ -1062,6 +1086,8 @@
+                         ordered_mime_types: _,
+                         data: _,
+                     } => None,
++                    // Defer regular clears until all pending offers have been resolved.
++                    SeatSelectionState::GotClear if matches!(selection_type, SelectionType::Regular) => None,
+                     SeatSelectionState::GotClear => {
+                         selection_state.reset(connection);
+                         None
+@@ -1158,6 +1184,9 @@
+                 continue;
+             }
+ 
++            if matches!(selection_type, SelectionType::Regular) {
++                state.retained.remove(&seat_name);
++            }
+             selection_state.got_pipes(connection, mime_types_with_pipes);
+         }
+ 
+@@ -1675,9 +1704,12 @@
+     }
+ }
+ 
++pub(crate) type ClipboardData = Arc<(Vec<Box<CStr>>, Arc<HashMap<Box<CStr>, ZeroizeSlice<Box<[u8]>>>>)>;
++
+ /// Sets the clipboard for a specific seat and selection type.
+ #[expect(clippy::too_many_arguments)]
+ fn set_clipboard<DataControl: DataControlV1>(
++    retained: &mut HashMap<u32, ClipboardData>,
+     connection: &mut Connection<State<DataControl>>,
+     data_control_manager: DataControl::DataControlManager,
+     seat_name: u32,
+@@ -1688,15 +1720,12 @@
+     ordered_mime_types: Vec<Rc<Box<CStr>>>,
+     data: HashMap<Rc<Box<CStr>>, ZeroizeSlice<Box<[u8]>>>,
+ ) {
+-    let source = data_control_manager.create_data_source(connection);
+-    for mime_type in ordered_mime_types {
+-        // Some mime types might have gotten ignored due to errors.
+-        // Only offer the mime types for which we have the data.
+-        if data.contains_key(&mime_type) {
+-            source.offer(connection, mime_type.deref().clone().into_c_string());
+-        }
+-    }
+-
++    let offered = ordered_mime_types
++        .iter()
++        .filter(|m| data.contains_key(*m))
++        .map(|m| m.deref().clone())
++        .collect::<Vec<_>>();
++    drop(ordered_mime_types);
+     let mut boxed_data = HashMap::with_capacity(data.len());
+     for (key, value) in data {
+         // Now that in the ordered_mime_types loop above all remaining Rc's have been dropped,
+@@ -1704,9 +1733,37 @@
+         boxed_data.insert(Rc::into_inner(key).unwrap(), value);
+     }
+ 
+-    let arc_data = Arc::new(boxed_data);
++    let arc_data = Arc::new((offered, Arc::new(boxed_data)));
++    if matches!(selection_type, SelectionType::Regular) {
++        retained.insert(seat_name, arc_data.clone());
++    }
++    publish(
++        connection,
++        data_control_manager,
++        seat_name,
++        data_control_device,
++        selection_sources,
++        selection_type,
++        arc_data,
++    );
++    selection_state.reset(connection);
++}
++
++fn publish<DataControl: DataControlV1>(
++    connection: &mut Connection<State<DataControl>>,
++    data_control_manager: DataControl::DataControlManager,
++    seat_name: u32,
++    data_control_device: DataControl::DataControlDevice,
++    selection_sources: &mut HashMap<ObjectId, DataControl::DataControlSource>,
++    selection_type: SelectionType,
++    arc_data: ClipboardData,
++) {
++    let source = data_control_manager.create_data_source(connection);
++    for mime_type in &arc_data.0 {
++        source.offer(connection, mime_type.clone().into_c_string());
++    }
+     connection.set_callback_for(source, move |event_context| {
+-        data_source_cb(seat_name, selection_type, event_context, &arc_data);
++        data_source_cb(seat_name, selection_type, event_context, &arc_data.1);
+     });
+ 
+     let source_id = source.id().as_u32();
+@@ -1730,6 +1787,4 @@
+         selection_type.get_clipboard_type_str(false),
+         source_id,
+     );
+-
+-    selection_state.reset(connection);
+ }

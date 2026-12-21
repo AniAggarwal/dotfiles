@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep ordinary Wayland copies available after source exit or clear
+PartOf=graphical-session.target
+
+[Service]
+# Leave KeePassXC and wl-copy --sensitive in control of their own expiry.
+ExecStart=%h/.local/bin/wl-clip-retain --clipboard regular --all-mime-type-regex '^(?!x-kde-passwordManagerHint).+'
+Restart=on-failure
+RestartSec=2
+LimitCORE=0
+Environment=RUST_LOG=error
